@@ -33,7 +33,7 @@ state() { # one line: cable, port role, usb device ids
 }
 if [ "$mode" = adb-wifi ] || [ "$mode" = adb-off ]; then
 	if [ "$mode" = adb-off ]; then
-		R "setprop persist.adb.tcp.port ''; setprop service.adb.tcp.port -1; stop adbd; start adbd"; echo "ADB over Wi-Fi off; adbd: $(R 'getprop init.svc.adbd')"; exit 0
+		R "export PATH=/system/bin:/system/xbin:\$PATH; setprop persist.adb.tcp.port ''; setprop service.adb.tcp.port -1; stop adbd; start adbd"; echo "ADB over Wi-Fi off; adbd: $(R 'getprop init.svc.adbd')"; exit 0
 	fi
 	key="${2:-}"
 	if [ -n "$key" ]; then
@@ -41,9 +41,11 @@ if [ "$mode" = adb-wifi ] || [ "$mode" = adb-off ]; then
 		R "mkdir -p /data/misc/adb; touch /data/misc/adb/adb_keys; grep -qF '${key%% *}' /data/misc/adb/adb_keys || echo '$key' >> /data/misc/adb/adb_keys; chown system:shell /data/misc/adb/adb_keys; chmod 640 /data/misc/adb/adb_keys"
 		echo "authorized keys now: $(R 'wc -l < /data/misc/adb/adb_keys')"
 	fi
-	R "settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; stop adbd; start adbd"
+	R "export PATH=/system/bin:/system/xbin:\$PATH; settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; stop adbd; start adbd"
 	sleep 3
-	ip=$(R "ip -4 addr show wlan0" | grep -oE 'inet [0-9.]+' | awk '{print $2}' | head -1)
+	ip=$(R "/system/bin/ip -4 addr show wlan0" | grep -oE 'inet [0-9.]+' | awk '{print $2}' | head -1)
+	[ -n "$ip" ] || ip=$(R "/system/bin/ifconfig wlan0" | grep -oE 'inet addr:[0-9.]+' | cut -d: -f2)
+	[ -n "$ip" ] || ip=$(R "cat /proc/net/fib_trie" | awk '/32 host LOCAL/ {print prev} {prev = $2}' | grep -vE '^127\.' | head -1)
 	echo "adbd: $(R 'getprop init.svc.adbd'), tcp port: $(R 'getprop service.adb.tcp.port'), listening: $(R 'ss -ltn 2>/dev/null || netstat -ltn' | grep -c ':5555 ')"
 	echo "RESULT: adb connect ${ip:-?}:5555"
 	exit 0

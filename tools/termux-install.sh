@@ -25,7 +25,8 @@ while [ $# -gt 0 ]; do case "$1" in
 	--no-build) BUILD=0; shift;;
 	--all-variants) ALLV="--all-variants"; shift;;   # test variants too (needs ~2.5 GB RAM: not on 4 GB phones)
 	--zipmix) ZIPB="${ZIPB:-} --zipmix"; shift;;   # also build ccminer-verus-zipmix (single-nonce Haraka as a zip network)
-	--v23br) ZIPB="${ZIPB:-} --v23br"; shift;;     # also build ccminer-verus-v23br (2.3 step with a same-slot branch)
+	--v23br) ZIPB="${ZIPB:-} --v23br"; shift;;     # also build ccminer-verus-v23br (now the same code as the default)
+	--v23mask) ZIPB="${ZIPB:-} --v23mask"; shift;; # also build ccminer-verus-v23mask (the older 2.3 step mask form)
 	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;

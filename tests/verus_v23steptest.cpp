@@ -1,7 +1,7 @@
 /* verus_v23steptest.cpp - the 2.3 step as the lane code runs it (verus_v23_step_row, key words in registers)
  * against the reference step (verus_v23_step, both key words read back from memory), with the two key
  * stores forced onto ONE slot in half of the iterations (prand == prandex) and onto two slots in the rest.
- * Build once plain and once with -DVERUS_V23BR (the branch form):
+ * Build once plain (the same-slot branch form) and once with -DVERUS_V23MASK (the mask form):
  *   clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -I. -Iverus tests/verus_v23steptest.cpp hk.o hkp.o */
 #include "verus/verus_clhash_portable.cpp"
 #include <stdio.h>
@@ -25,8 +25,8 @@ int main(int argc, char **argv)
 		if (memcmp(&ref, &got, 16)) { if (bad < 5) printf("mismatch at %ld (same slot %d)\n", it, same); bad++; }
 	}
 	printf("v23steptest%s: %ld steps (%ld with both stores on one slot), %ld mismatches -> %s\n",
-#ifdef VERUS_V23BR
-		" v23br",
+#ifdef VERUS_V23MASK
+		" v23mask",
 #else
 		"",
 #endif

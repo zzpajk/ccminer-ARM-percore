@@ -4,12 +4,13 @@
 # interface (/sys/class/sec/led) and the generic /sys/class/leds/{red,green,blue,led_r,...}, first directly,
 # then through su (needs a rooted phone; inside a proot userland the direct writes normally fail).
 # MODE: steady (default), blink (500 ms on/off), find (blink + cycling colours + torch, vibration, max volume,
-# ringtone and spoken "here I am" via Termux:API for ~45 s; touches volume and the torch as well),
+# ringtone and spoken "here I am" via Termux:API for 45 s or the given SECONDS (3rd argument, up to 1800); touches volume and the torch as well),
 # quietfind (the same without any sound: LED colours, torch and vibration only; volume untouched).
 # Prints what it found and what worked.
 set -u
 c="${1:-cyan}"
 mode="${2:-steady}"
+dur="${3:-45}"; case "$dur" in ''|*[!0-9]*) dur=45;; esac; [ "$dur" -gt 1800 ] && dur=1800   # find / quietfind: seconds
 quiet=0; [ "$mode" = quietfind ] && { mode=find; quiet=1; }
 case "$c" in cyan) rgb=00ffff;; magenta) rgb=ff00ff;; red) rgb=ff0000;; green) rgb=00ff00;; blue) rgb=0000ff;;
 	white) rgb=ffffff;; off) rgb=000000;; [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) rgb=$c;;
@@ -58,12 +59,13 @@ suc "input keyevent KEYCODE_WAKEUP" && echo "  screen wake sent"
 snd=$(ls /system/media/audio/ringtones/*.ogg /system/media/audio/alarms/*.ogg 2>/dev/null | head -1)
 echo "  sound file: ${snd:-none}"
 [ $quiet = 0 ] && [ -n "$snd" ] && have termux-media-player && T termux-media-player play "$snd"
-end=$((SECONDS+45)); n=0
+end=$((SECONDS+dur)); n=0
 while [ $SECONDS -lt $end ]; do
 	cols=(ff0000 00ff00 0000ff ffffff ff00ff 00ffff); col=${cols[$((n%6))]}
 	[ -d /sys/class/sec/led ] && w /sys/class/sec/led/led_blink "0x$col 300 300" >/dev/null
 	have termux-torch && T termux-torch on
 	have termux-vibrate && T termux-vibrate -d 700 -f
+	[ $quiet = 0 ] && [ $n -gt 0 ] && [ $((n%20)) = 0 ] && [ -n "$snd" ] && have termux-media-player && T termux-media-player play "$snd"   # replay the ringtone (long runs)
 	[ $quiet = 0 ] && [ $((n%4)) = 0 ] && have termux-tts-speak && T termux-tts-speak -s ALARM "Here I am. Here I am."
 	sleep 1.2; have termux-torch && T termux-torch off; sleep 0.8; n=$((n+1))
 done

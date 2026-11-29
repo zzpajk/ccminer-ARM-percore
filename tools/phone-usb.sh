@@ -7,10 +7,6 @@
 # force-source N: TEMPORARILY writes "source" to /sys/class/typec/port0/port_type (phone acts as power source
 #           and USB host only), watches N s (max 300), lists any USB devices / interfaces that appear, then restores
 #           the original port_type (also on exit/kill). The only mode that changes anything.
-# adb-wifi "PUBKEY": CHANGES SETTINGS. Adds PUBKEY (the contents of ~/.android/adbkey.pub on the computer that will
-#           connect) to /data/misc/adb/adb_keys, so no on-screen prompt is needed, and turns on ADB over Wi-Fi on
-#           port 5555 (persistent). Prints the phone's IP:port. Without a key it only turns ADB over Wi-Fi on.
-# adb-off:  turns ADB over Wi-Fi off again (keys stay).
 # watch N:  samples the role / cable type / device list every 2 s for N seconds (max 600) and prints
 #           every change, so someone can replug or flip a cable and see what the phone makes of it.
 # Changes nothing: only reads files, dmesg and dumpsys (through su).
@@ -31,26 +27,6 @@ state() { # one line: cable, port role, usb device ids
 	devs=$(R 'for d in /sys/bus/usb/devices/*; do [ -f $d/idVendor ] && printf "%s:%s " $(cat $d/idVendor) $(cat $d/idProduct); done')
 	echo "cable=${cab:-?} | ${role:-role ?} | usb=[${devs% }]"
 }
-if [ "$mode" = adb-wifi ] || [ "$mode" = adb-off ]; then
-	if [ "$mode" = adb-off ]; then
-		R "export PATH=/system/bin:/system/xbin:\$PATH; setprop persist.adb.tcp.port ''; setprop service.adb.tcp.port -1; stop adbd; start adbd"; echo "ADB over Wi-Fi off; adbd: $(R 'getprop init.svc.adbd')"; exit 0
-	fi
-	key="${2:-}"
-	if [ -n "$key" ]; then
-		case "$key" in QAAAA*) ;; *) echo "that does not look like an adbkey.pub (it starts with QAAAA)"; exit 2;; esac
-		R "mkdir -p /data/misc/adb; touch /data/misc/adb/adb_keys; grep -qF '${key%% *}' /data/misc/adb/adb_keys || echo '$key' >> /data/misc/adb/adb_keys; chown system:shell /data/misc/adb/adb_keys; chmod 640 /data/misc/adb/adb_keys"
-		echo "authorized keys now: $(R 'wc -l < /data/misc/adb/adb_keys')"
-	fi
-	R "export PATH=/system/bin:/system/xbin:\$PATH; settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; stop adbd; start adbd"
-	sleep 3
-	ip=$(R "/system/bin/ip -4 addr show wlan0" | grep -oE 'inet [0-9.]+' | awk '{print $2}' | head -1)
-	[ -n "$ip" ] || ip=$(R "/system/bin/ifconfig wlan0" | grep -oE 'inet addr:[0-9.]+' | cut -d: -f2)
-	[ -n "$ip" ] || ip=$(R "cat /proc/net/fib_trie" | awk '/32 host LOCAL/ {print prev} {prev = $2}' | grep -vE '^127\.' | head -1)
-	echo "adbd: $(R 'getprop init.svc.adbd'), tcp port: $(R 'getprop service.adb.tcp.port'), listening: $(R 'ss -ltn 2>/dev/null || netstat -ltn' | grep -c ':5555 ')"
-	echo "RESULT: adb connect ${ip:-?}:5555"
-	exit 0
-fi
-
 if [ "$mode" = kernel ]; then
 	echo "== uname"; R 'uname -a; cat /proc/version'
 	echo "== props"; R 'getprop | grep -E "ro.lineage|ro.build.(fingerprint|version.release|date|id)|ro.product.(device|model)|ro.boot.bootloader|ro.bootimage|ro.build.flavor"'

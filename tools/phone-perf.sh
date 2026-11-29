@@ -29,9 +29,22 @@ SU=""
 for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 [ -n "$SU" ] || { echo "needs Android root (su): hardware counters are closed to apps (perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null))"; exit 1; }
 asroot() { timeout "$1" "$SU" -c "$2" </dev/null; }
-for p in /proc/[0-9]*; do
-	case "$(cat "$p/comm" 2>/dev/null)" in ccminer*) echo "another ccminer is running (pid ${p#/proc/}); stop it first"; exit 1;; esac
-done
+other_miner() { local p; for p in /proc/[0-9]*; do case "$(cat "$p/comm" 2>/dev/null)" in ccminer*) echo "${p#/proc/}"; return 0;; esac; done; return 1; }
+# verusProxy's watchdog (~/.termux/boot/verusproxy-setup, lock ~/.verusproxy/boot.lock) keeps the phone's miner running.
+# It checks every 60 s for a job under ~/verus-runs/, then stops the miner, writes ~/.verusproxy/miner.paused and
+# starts the miner again after the job. So with a live watchdog, wait for it (up to 180 s) instead of failing.
+VPW=/data/data/com.termux/files/home/.verusproxy
+if op=$(other_miner); then
+	wd=$(cat "$VPW/boot.lock/pid" 2>/dev/null)
+	if [ -n "$wd" ] && kill -0 "$wd" 2>/dev/null; then
+		echo "$(date '+%F %T') ccminer pid $op runs under the verusProxy watchdog (pid $wd): waiting for it to pause the miner"
+		for i in $(seq 36); do sleep 5; op=$(other_miner) || break; done
+		[ -f "$VPW/miner.paused" ] && echo "$(date '+%F %T') watchdog paused the miner ($VPW/miner.paused); it restarts it after this job"
+	fi
+fi
+if op=$(other_miner); then
+	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
+fi
 BIN=""; for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep-jt4 2>/dev/null | head -1)
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep 2>/dev/null | head -1)

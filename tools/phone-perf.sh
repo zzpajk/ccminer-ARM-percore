@@ -32,7 +32,7 @@ asroot() { timeout "$1" "$SU" -c "$2" </dev/null; }
 for p in /proc/[0-9]*; do
 	case "$(cat "$p/comm" 2>/dev/null)" in ccminer*) echo "another ccminer is running (pid ${p#/proc/}); stop it first"; exit 1;; esac
 done
-BIN=""; [ -x "$HOME/ccminer/ccminer-verus" ] && BIN="$HOME/ccminer/ccminer-verus"
+BIN=""; for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep-jt4 2>/dev/null | head -1)
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep 2>/dev/null | head -1)
 [ -x "${BIN:-}" ] || { echo "no benchmark binary found (run termux-install or a bench job first)"; exit 1; }

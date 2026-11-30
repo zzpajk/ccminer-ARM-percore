@@ -910,6 +910,15 @@ FORCE_INLINE uint64_t verus_fold_index(uint64_t selector)
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
+/* the remainder into lane 0 of a vector, upper 96 bits zero: FMOV Sd, Wn (one instruction instead of MOVI + INS) */
+FORCE_INLINE __m128i verus_rem_fmov(uint32_t r)
+{
+#if defined(__aarch64__)
+	__m128i v; __asm__("fmov %s0, %w1" : "=w"(v) : "r"(r)); return v;
+#else
+	return _mm_cvtsi32_si128_emu((int32_t)r);
+#endif
+}
 template<int SEL, int FIXC = -1>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
@@ -1467,7 +1476,7 @@ if (SEL & 2) {
 				const __m128i okd = _mm_xor_si128_emu(onekey, td); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(okd); \
-				const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); \
+				const __m128i modulo = (SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				const __m128i accd = _mm_xor_si128_emu(modulo, acc); \
 				const __m128i tcl = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const __m128i addc = _mm_xor_si128_emu(onekey, tcl); \
@@ -1481,7 +1490,7 @@ if (SEL & 2) {
 				onekey = _mm_xor_si128_emu(onekey, temp2); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(onekey); \
-				const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); \
+				const __m128i modulo = (SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				acc = _mm_xor_si128_emu(modulo, acc); \
 				f_ok = onekey; \
 			} else { \
@@ -1982,6 +1991,8 @@ template void verusclhash_port2_2_xN<2, 3200 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<2, (7296 | 2097152) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aid: VERUS_SEL=4201856 (7552 with FMOV for the case 0x0c remainder, SEL bit 22) */
 template void verusclhash_port2_2_xN<2, (7296 | 4194304) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=12590464 (4201856 plus FMOV for the case 0x18 remainders, SEL bit 23) */
+template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

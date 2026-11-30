@@ -1002,7 +1002,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		/* index = case | rounds << 3, as lsr #58 + bfxil (two instructions in front of the table load) */
 		uint64_t fidx = ((selector >> 58) & ~(uint64_t)7) | ((selector >> 2) & 7);
 #if defined(__aarch64__)
-		if (VERUS_FOLD && (SEL & 2048) && FIXC < 0) {
+		if (VERUS_FOLD && ((SEL & 2048) || (SEL & 524288)) && FIXC < 0) {   /* SEL bit 19 (524288): this two-instruction index without bit 11's other changes (A53 test, 2026-11-30) */
 			__asm__("lsr %0, %1, #58\n\tbfxil %0, %1, #2, #3" : "=&r"(fidx) : "r"(selector));
 			if (fidx > 63) __builtin_unreachable();
 		}
@@ -1964,6 +1964,10 @@ template void verusclhash_port2_2_xN<2, 2211 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<2, 7296 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aid (VERUS_SEL=7584): 7552 with the branch-free case 0x0c (SEL bit 32) */
 template void verusclhash_port2_2_xN<2, 7328 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aids (2026-11-30): VERUS_SEL=3456 (7552 with the shared dispatch instead of per-case jumps) and
+ * VERUS_SEL1=787584 (the A53's 263296 with the two-instruction fold index, SEL bit 19) */
+template void verusclhash_port2_2_xN<2, 3200 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */

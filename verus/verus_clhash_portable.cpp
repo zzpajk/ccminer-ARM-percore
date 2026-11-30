@@ -1118,7 +1118,14 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 			const int64_t dividend = _mm_cvtsi128_si64_emu(acc);
                         asm(".global __use_realtime_division\n");
-			const __m128i modulo = _mm_cvtsi32_si128_emu(VERUS_ABL_MOD(dividend, divisor));
+			__m128i modulo;
+#if defined(__aarch64__)
+			if (SEL & 4194304) {   /* SEL bit 22 (test 2026-11-30): FMOV Sd, Wn puts the remainder in lane 0 and clears the rest */
+				const uint32_t r_ = (uint32_t)VERUS_ABL_MOD(dividend, divisor);
+				__asm__("fmov %s0, %w1" : "=w"(modulo) : "r"(r_));
+			} else
+#endif
+			modulo = _mm_cvtsi32_si128_emu(VERUS_ABL_MOD(dividend, divisor));
 			acc = _mm_xor_si128_emu(modulo, acc);
 
 			const __m128i tempa1 = _mm_mulhrs_epi16_emu(acc, temp1);
@@ -1973,6 +1980,8 @@ template void verusclhash_port2_2_xN<2, 7328 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<2, 3200 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aid: VERUS_SEL=2104704 (7552 with the case 0x0c *prandex load ahead of the divide, SEL bit 21) */
 template void verusclhash_port2_2_xN<2, (7296 | 2097152) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=4201856 (7552 with FMOV for the case 0x0c remainder, SEL bit 22) */
+template void verusclhash_port2_2_xN<2, (7296 | 4194304) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

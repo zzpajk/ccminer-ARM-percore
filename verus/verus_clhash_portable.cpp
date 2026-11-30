@@ -1105,12 +1105,16 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		{
 			const __m128i temp1 = VPRE_X;
 			const __m128i temp2 = VPRE_S;
+			/* SEL bit 21 (2097152, test 2026-11-30): load *prandex before the divide, so the load overlaps the
+			 * SDIV latency. Safe in both arms: nothing in this round stores before they read *prandex. */
+			const __m128i y0c = (SEL & 2097152) ? VPRE_Y : temp1;
 			const __m128i add1 = _mm_xor_si128_emu(temp1, temp2);
 
 			// cannot be zero here
 			const int32_t divisor = (uint32_t)selector;
 
 			acc = _mm_xor_si128_emu(add1, acc);
+			if (SEL & 2097152) __asm__ volatile("" : "+w"(acc) : "w"(y0c));   /* the divide waits on this, so the load is issued first */
 
 			const int64_t dividend = _mm_cvtsi128_si64_emu(acc);
                         asm(".global __use_realtime_division\n");
@@ -1127,7 +1131,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 				 *   odd:  *prandex = tempa2; acc ^= clmul(Y ^ Q) ^ clmul(Q); *prand = mulhrs(acc, Y) ^ Y
 				 *   even: *prandex = tempa2; *prand = Y;                     acc ^= Q */
 				const uint64_t odd = (uint64_t)dividend & 1;
-				const __m128i Y = VPRE_Y;
+				const __m128i Y = ((SEL & 2097152) ? y0c : VPRE_Y);
 				const __m128i Q = VPRE_B;
 				const uint64x2_t m = vdupq_n_u64(0 - odd);
 				const __m128i v = _mm_xor_si128_emu(Y, Q);
@@ -1140,7 +1144,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			} else
 			if (dividend & 1)
 			{
-				const __m128i temp12 = VPRE_Y;
+				const __m128i temp12 = ((SEL & 2097152) ? y0c : VPRE_Y);
 				VST_PX(tempa2);
 
 				const __m128i temp22 = VPRE_B;
@@ -1156,7 +1160,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			}
 			else
 			{
-				const __m128i vy_last = VPRE_Y;   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+				const __m128i vy_last = ((SEL & 2097152) ? y0c : VPRE_Y);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
 				VST_PX(tempa2);
 				VST_PR(vy_last);
 				const __m128i tempb4 = VPRE_B;
@@ -1967,6 +1971,8 @@ template void verusclhash_port2_2_xN<2, 7328 | VERUS_V23>(void **, const unsigne
 /* 2.3 testing aids (2026-11-30): VERUS_SEL=3456 (7552 with the shared dispatch instead of per-case jumps) and
  * VERUS_SEL1=787584 (the A53's 263296 with the two-instruction fold index, SEL bit 19) */
 template void verusclhash_port2_2_xN<2, 3200 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=2104704 (7552 with the case 0x0c *prandex load ahead of the divide, SEL bit 21) */
+template void verusclhash_port2_2_xN<2, (7296 | 2097152) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

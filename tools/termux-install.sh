@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do case "$1" in
 	--zipmix) ZIPB="${ZIPB:-} --zipmix"; shift;;   # also build ccminer-verus-zipmix (single-nonce Haraka as a zip network)
 	--v23br) ZIPB="${ZIPB:-} --v23br"; shift;;     # also build ccminer-verus-v23br (now the same code as the default)
 	--v23mask) ZIPB="${ZIPB:-} --v23mask"; shift;; # also build ccminer-verus-v23mask (the older 2.3 step mask form)
+	--tune=*) ZIPB="${ZIPB:-} $1"; shift;;        # also build ccminer-verus-tune-CPU (whole miner with -mtune=CPU instead of cortex-a53)
 	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;

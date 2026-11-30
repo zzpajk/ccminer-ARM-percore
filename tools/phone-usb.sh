@@ -34,7 +34,7 @@ if [ "$mode" = reboot ]; then
 	case "$up" in ''|*[!0-9]*) echo "RESULT: could not read the uptime, not rebooting"; exit 1;; esac
 	if [ "$up" -lt 900 ]; then echo "RESULT: uptime ${up} s is under 15 min, not rebooting again"; exit 0; fi
 	echo "RESULT: uptime ${up} s; rebooting in 90 s"
-	"$SU" -c "setsid sh -c 'sleep 90; svc power reboot 2>/dev/null || /system/bin/reboot' </dev/null >/dev/null 2>&1 &" </dev/null
+	"$SU" -c "setsid sh -c 'sleep 90; setprop sys.powerctl reboot' </dev/null >/dev/null 2>&1 &" </dev/null
 	exit 0
 fi
 if [ "$mode" = kernel ]; then

@@ -35,6 +35,9 @@
 /* SEL bit 27, with bit 25 (reviewer, 2026-12-01): the same reciprocal on the signed dividend (SMULH, no abs / sign
  * restore). Valid for the 0x18 divisors: (d & 0x1c) == 0x18 gives |d| >= 5, so m < 2^62 is a positive int64. */
 #define VERUS_R18S 134217728
+/* SEL bit 28, 2.3 testing aid (reviewer, 2026-12-01): in the 2.3 step, row[3] ^ rc and acc ^ rc are formed while the
+ * first PMULL runs, so only one EOR (and the lane DUP) sits between the two PMULLs instead of two */
+#define VERUS_V23EM 268435456
 #endif
 
 #include <assert.h>
@@ -436,7 +439,7 @@ FORCE_INLINE void verus_v23_rows_at(__m128i *pc, const __m128i *P)
 	}
 }
 FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m128i *row,
-		const __m128i vpr, const __m128i vpx, const bool same)
+		const __m128i vpr, const __m128i vpx, const bool same, const bool early = false)
 {
 	const __m128i pqx = _mm_load_si128_emu(row + 2);
 	const __m128i qpxp = _mm_load_si128_emu(row + 3);
@@ -451,6 +454,13 @@ FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m
 	const __m128i addp = _mm_xor_si128_emu(pqx, vandq_s64(keep, _mm_xor_si128_emu(vpr, vpx)));
 #endif
 	const __m128i clp = _mm_clmulepi64_si128_emu(addp, addp, 0x10);
+	if (early) {
+		__m128i mask = _mm_xor_si128_emu(qpxp, rcst), base = _mm_xor_si128_emu(acc, rcst);
+		__asm__("" : "+w"(mask)); __asm__("" : "+w"(base));   /* keep the compiler from re-associating them */
+		const __m128i addq = _mm_xor_si128_emu(clp, mask);
+		const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+		return _mm_xor_si128_emu(_mm_xor_si128_emu(base, clp), clq);
+	}
 	const __m128i t = _mm_xor_si128_emu(clp, rcst);
 	const __m128i addq = _mm_xor_si128_emu(qpxp, t);
 	const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
@@ -1612,7 +1622,7 @@ if (SEL & 2) {
 		 * function and passes round 0, so it has no 2.3 form. */
 		static_assert(!((SEL & VERUS_V23) && (SEL & 8192)), "VerusHash 2.3 is not implemented for the goto dispatch");
 		/* (all 2.3 callers of this function are in verusclhash_port2_2_xN, whose pc has the table) */
-		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex);
+		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0);
 #undef VST_PR
 #undef VST_PX
 	}
@@ -2075,6 +2085,8 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **,
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL=167779712: 33561984 with the reciprocal on the signed dividend (SEL bit 27, SMULH) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL=301997440: 33561984 with the 2.3 step masks formed early (SEL bit 28) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

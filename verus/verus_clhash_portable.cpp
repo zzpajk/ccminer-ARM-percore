@@ -21,6 +21,11 @@
 #include "haraka_portable.h"
 #ifndef VERUS_V23
 #define VERUS_V23 1048576   /* SEL bit 20, VerusHash 2.3 (as in verus_clhash.h) */
+/* SEL bit 24, 2.3 testing aid: the first AES round of a buffer word, aesenc(P, k) = AESMC(AESE(P, 0)) ^ k, takes
+ * AESMC(AESE(P, 0)) from the selector row (computed once per hash); rows are 128 bytes:
+ *   row[pi] = { P[pi], P[pi ^ 1], <2.3 step words>, T[pi], T[pi ^ 1], -, - },  T[x] = AESMC(AESE(P[x], 0))
+ * Used by case 0x10 (both chains) and the AES arm of case 0x14 (the buffer chain). */
+#define VERUS_V23AT 16777216
 #endif
 
 #include <assert.h>
@@ -407,6 +412,18 @@ FORCE_INLINE void verus_v23_rows(__m128i *pc, const __m128i *P)
 		pc[4 * pi] = P[pi]; pc[4 * pi + 1] = P[pi ^ 1];
 		pc[4 * pi + 2] = _mm_xor_si128_emu(P[pi], P[pi ^ 3]);
 		pc[4 * pi + 3] = _mm_xor_si128_emu(_mm_xor_si128_emu(P[pi], P[pi ^ 1]), P[pi ^ 2]);
+	}
+}
+FORCE_INLINE void verus_v23_rows_at(__m128i *pc, const __m128i *P)
+{
+	__m128i T[4];
+	for (int x = 0; x < 4; x++) T[x] = (__m128i)vaesmcq_u8(vaeseq_u8((uint8x16_t)P[x], (uint8x16_t){}));
+	for (int pi = 0; pi < 4; pi++) {
+		pc[8 * pi] = P[pi]; pc[8 * pi + 1] = P[pi ^ 1];
+		pc[8 * pi + 2] = _mm_xor_si128_emu(P[pi], P[pi ^ 3]);
+		pc[8 * pi + 3] = _mm_xor_si128_emu(_mm_xor_si128_emu(P[pi], P[pi ^ 1]), P[pi ^ 2]);
+		pc[8 * pi + 4] = T[pi]; pc[8 * pi + 5] = T[pi ^ 1];
+		pc[8 * pi + 6] = pc[8 * pi + 7] = _mm_setzero_si128();
 	}
 }
 FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m128i *row,
@@ -967,7 +984,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 
 		// select random start and order of pbuf processing
-		pbuf = (SEL & 8192) ? xpbuf : (SEL & VERUS_V23) ? pbuf_copy + 4 * (selector & 3) : pbuf_copy + (selector & 3);
+		pbuf = (SEL & 8192) ? xpbuf : (SEL & VERUS_V23) ? pbuf_copy + ((SEL & VERUS_V23AT) ? 8 : 4) * (selector & 3) : pbuf_copy + (selector & 3);
 		pbsf = (SEL & 8192) ? xpbsf : (SEL & VERUS_V23) ? pbuf + 1 : (SEL & 2048) ? pbuf_copy + ((selector & 3) ^ 1) : pbuf - selector_fudge;   /* 2.3: verus_v23_rows */
 		/* SEL bit 9 (512), "preload": every case starts by reading *prand, *prandex, *pbuf and *pbsf (before
 		 * any store of the round), so they are loaded here, BEFORE the unpredictable case jump. After a
@@ -1190,10 +1207,17 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i *rc = prand;
 			__m128i tmp;
 
-			__m128i temp1 = VPRE_S;
-			__m128i temp2 = VPRE_B;
-
-			AES2(temp1, temp2, 0);
+			__m128i temp1, temp2;
+			if ((SEL & VERUS_V23AT) && (SEL & VERUS_V23)) {   /* first round from the row: T ^ key */
+				temp1 = _mm_xor_si128_emu(_mm_load_si128_emu(pbuf + 5), rc[0]);
+				temp2 = _mm_xor_si128_emu(_mm_load_si128_emu(pbuf + 4), rc[1]);
+				temp1 = _mm_aesenc_si128(temp1, rc[2]);
+				temp2 = _mm_aesenc_si128(temp2, rc[3]);
+			} else {
+				temp1 = VPRE_S;
+				temp2 = VPRE_B;
+				AES2(temp1, temp2, 0);
+			}
 			MIX2_EMU(temp1, temp2);
 
 			AES2(temp1, temp2, 4);
@@ -1450,6 +1474,15 @@ if (SEL & 2) {
 				const __m128i add1 = _mm_xor_si128_emu(onekey, temp2); \
 				const __m128i clprod1 = _mm_clmulepi64_si128_emu(add1, add1, 0x10); \
 				acc = _mm_xor_si128_emu(clprod1, acc); \
+			} else if ((SEL & VERUS_V23AT) && (SEL & VERUS_V23)) { \
+				__m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbuf + 5 : pbuf + 4);   /* T of pbsf / pbuf */ \
+				const uint64_t roundidx = f_aes++ << 2; \
+				onekey = _mm_aesenc_si128(onekey, rc[roundidx]); \
+				temp2 = _mm_xor_si128_emu(temp2, rc[roundidx + 1]); \
+				onekey = _mm_aesenc_si128(onekey, rc[roundidx + 2]); \
+				temp2 = _mm_aesenc_si128(temp2, rc[roundidx + 3]); \
+				MIX2_EMU(onekey, temp2); \
+				acc = _mm_xor_si128_emu(acc, _mm_xor_si128_emu(onekey, temp2)); \
 			} else { \
 				__m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const uint64_t roundidx = f_aes++ << 2; \
@@ -1707,7 +1740,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 	__m128i *rs[N];
 	uint16_t * __restrict fr[N], * __restrict fre[N];
 	__m128i *gp[N], *gpx[N];
-	alignas(64) __m128i pc[N][(SEL & VERUS_V23) ? 16 : 4];   /* 2.3: verus_v23_rows */
+	alignas(64) __m128i pc[N][(SEL & VERUS_V23) ? ((SEL & VERUS_V23AT) ? 32 : 16) : 4];   /* 2.3: verus_v23_rows */
 	__m128i acc[N];
 #pragma clang loop unroll(full)
 	for (int l = 0; l < N; l++) {
@@ -1716,7 +1749,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		fr[l] = fixrand_in[l]; fre[l] = fixrandex_in[l]; gp[l] = g_prand_in[l]; gpx[l] = g_prandex_in[l];
 		if (SEL & VERUS_V23) {
 			const __m128i P[4] = { _mm_xor_si128(a[0], a[2]), _mm_xor_si128(a[1], a[3]), a[2], a[3] };
-			verus_v23_rows(pc[l], P);
+			if (SEL & VERUS_V23AT) verus_v23_rows_at(pc[l], P); else verus_v23_rows(pc[l], P);
 		} else {
 			pc[l][0] = _mm_xor_si128(a[0], a[2]); pc[l][1] = _mm_xor_si128(a[1], a[3]); pc[l][2] = a[2]; pc[l][3] = a[3];
 		}
@@ -1996,6 +2029,10 @@ template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(
 /* 2.3 testing aid: VERUS_SEL=14687616 (7552 with every small M2 change together: 0x0c load hoist, FMOV 0x0c and 0x18) */
 template void verusclhash_port2_2_xN<2, (7296 | 2097152 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid (2026-12-01): VERUS_SEL=16784768 / VERUS_SEL1=17040512, the M2 7552 and the A53 263296 with the
+ * first AES round of the buffer words taken from the row table (SEL bit 24, VERUS_V23AT) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */

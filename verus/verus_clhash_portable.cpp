@@ -26,6 +26,12 @@
  *   row[pi] = { P[pi], P[pi ^ 1], <2.3 step words>, T[pi], T[pi ^ 1], -, - },  T[x] = AESMC(AESE(P[x], 0))
  * Used by case 0x10 (both chains) and the AES arm of case 0x14 (the buffer chain). */
 #define VERUS_V23AT 16777216
+/* SEL bits 25 / 26, 2.3 testing aids (reviewer, 2026-12-01): every divide arm of one case 0x18 visit uses the same
+ * divisor, so the folded 0x18 chain takes the remainder from one reciprocal m = UINT64_MAX / |d| per visit
+ * (q = umulh(|a|, m) is the quotient or one below it; one correction). Bit 25: on every visit. Bit 26: only on
+ * visits with at least two divide arms (decided at the entry, where the subround count is known). */
+#define VERUS_R18 33554432
+#define VERUS_R18T 67108864
 #endif
 
 #include <assert.h>
@@ -927,6 +933,15 @@ FORCE_INLINE uint64_t verus_fold_index(uint64_t selector)
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
+/* (int32_t)(a % d) for d != 0 with b = |d| and m = UINT64_MAX / b (VERUS_R18) */
+FORCE_INLINE uint32_t verus_rem_rcp(int64_t a, uint64_t b, uint64_t m)
+{
+	const uint64_t ua = a < 0 ? 0 - (uint64_t)a : (uint64_t)a;
+	const uint64_t q = (uint64_t)(((unsigned __int128)ua * m) >> 64);
+	uint64_t r = ua - q * b;
+	r = r >= b ? r - b : r;
+	return (uint32_t)(a < 0 ? 0 - r : r);
+}
 /* the remainder into lane 0 of a vector, upper 96 bits zero: FMOV Sd, Wn (one instruction instead of MOVI + INS) */
 FORCE_INLINE __m128i verus_rem_fmov(uint32_t r)
 {
@@ -1023,6 +1038,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		/* Set only by the entry stubs of cases 0x14 / 0x18 (so nothing is added in front of the jump for the
 		 * other cases): entering at round r means R == r, so the last round's key word is prand + r. */
 		const __m128i *f_end = prand;              /* key word of the last round (round 0) */
+		uint64_t f_rb = 0, f_rm = 0;               /* VERUS_R18: |divisor| and its reciprocal (f_rm 0: use the divide) */
 		uint64_t f_aes = 0;                        /* AES arms executed so far in case 0x14 */
 		__m128i f_ok = acc;                        /* 'onekey' of the last round in case 0x18 */
 		/* index = case | rounds << 3, as lsr #58 + bfxil (two instructions in front of the table load) */
@@ -1449,7 +1465,14 @@ if (SEL & 2) {
 #define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); __asm__ volatile(""); goto verus_f14_##r;
 				VERUS_S14(7) VERUS_S14(6) VERUS_S14(5) VERUS_S14(4) VERUS_S14(3) VERUS_S14(2) VERUS_S14(1) VERUS_S14(0)
 #undef VERUS_S14
-#define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); __asm__ volatile(""); goto verus_f18_##r;
+#define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); \
+				if (SEL & (VERUS_R18 | VERUS_R18T)) { \
+					const int32_t d_ = (int32_t)(uint32_t)selector; \
+					f_rb = d_ < 0 ? 0 - (uint64_t)(int64_t)d_ : (uint64_t)d_; \
+					const uint64_t bits_ = (selector >> 28) & ((2ULL << (r)) - 1); \
+					f_rm = ((SEL & VERUS_R18) || (bits_ & (bits_ - 1))) ? UINT64_MAX / f_rb : 0; \
+				} \
+				__asm__ volatile(""); goto verus_f18_##r;
 				VERUS_S18(7) VERUS_S18(6) VERUS_S18(5) VERUS_S18(4) VERUS_S18(3) VERUS_S18(2) VERUS_S18(1) VERUS_S18(0)
 #undef VERUS_S18
 			}
@@ -1523,7 +1546,8 @@ if (SEL & 2) {
 				onekey = _mm_xor_si128_emu(onekey, temp2); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(onekey); \
-				const __m128i modulo = (SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
+				const __m128i modulo = ((SEL & VERUS_R18) || ((SEL & VERUS_R18T) && f_rm)) ? _mm_cvtsi32_si128((int32_t)verus_rem_rcp(dividend, f_rb, f_rm)) : \
+					(SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				acc = _mm_xor_si128_emu(modulo, acc); \
 				f_ok = onekey; \
 			} else { \
@@ -2033,6 +2057,10 @@ template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, cons
  * first AES round of the buffer words taken from the row table (SEL bit 24, VERUS_V23AT) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aids (2026-12-01): VERUS_SEL=33561984 / 67116416, 7552 with the case 0x18 remainders from one reciprocal
+ * per visit (SEL bit 25: every visit; bit 26: visits with at least two divide arms) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */

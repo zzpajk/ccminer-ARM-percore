@@ -1993,6 +1993,8 @@ template void verusclhash_port2_2_xN<2, (7296 | 2097152) | VERUS_V23>(void **, c
 template void verusclhash_port2_2_xN<2, (7296 | 4194304) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aid: VERUS_SEL=12590464 (4201856 plus FMOV for the case 0x18 remainders, SEL bit 23) */
 template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=14687616 (7552 with every small M2 change together: 0x0c load hoist, FMOV 0x0c and 0x18) */
+template void verusclhash_port2_2_xN<2, (7296 | 2097152 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

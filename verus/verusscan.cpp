@@ -552,15 +552,26 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 	const int NL = NLT;
 	constexpr int NX = NLT > 1 ? NLT - 1 : 1;   /* extra lanes (at least 1 so the arrays are valid) */
 	alignas(64) __m128i keyL[NX][VERUS_KEY_SIZE128 + 8];
+	/* testing aid (2026-12-01): VERUS_KOFF=N (0-127) puts the extra lanes' key copies in a 4 KB-aligned heap
+	 * block at N * 64 bytes instead of on the stack (the stack frame stays the same), to map L1d set conflicts */
+	__m128i (*keyLp)[VERUS_KEY_SIZE128 + 8] = keyL;
+	{
+		static int koff = -2;
+		if (koff == -2) { const char *e = getenv("VERUS_KOFF"); koff = (e && e[0]) ? atoi(e) : -1; if (koff > 127) koff = 127;
+			if (koff >= 0) applog(LOG_INFO, "VERUS_KOFF=%d: extra lanes' key copies at heap offset %d bytes (mod 4096: %d)", koff, koff * 64, (koff * 64) % 4096); }
+		static __thread unsigned char *kmem = NULL;
+		if (koff >= 0 && !kmem && posix_memalign((void **)&kmem, 4096, sizeof(keyL) + 8192)) kmem = NULL;
+		if (koff >= 0 && kmem) keyLp = (__m128i (*)[VERUS_KEY_SIZE128 + 8])(kmem + koff * 64);
+	}
 	alignas(64) __m128i gpL[NX][32], gpxL[NX][32];
 	alignas(16) uint8_t halfL[NX][64];
 	uint16_t fixrandL[NX][128] __attribute__((aligned(16))), fixrandexL[NX][32] __attribute__((aligned(16)));   /* 128: selector journal (SEL bit 2048) */
 	struct verus_lane L[NLT];
 	L[0] = (struct verus_lane){ c->data_key, c->fixrand, c->fixrandex, c->gp, c->gpx, c->blockhash_half, c->pristine };
 	for (int l = 1; l < NL; l++) {
-		memcpy(keyL[l - 1], c->data_key, VERUS_KEY_SIZE128 * sizeof(__m128i));
+		memcpy(keyLp[l - 1], c->data_key, VERUS_KEY_SIZE128 * sizeof(__m128i));
 		memcpy(halfL[l - 1], c->blockhash_half, 64);
-		L[l] = (struct verus_lane){ keyL[l - 1], fixrandL[l - 1], fixrandexL[l - 1], gpL[l - 1], gpxL[l - 1], halfL[l - 1], c->pristine };
+		L[l] = (struct verus_lane){ keyLp[l - 1], fixrandL[l - 1], fixrandexL[l - 1], gpL[l - 1], gpxL[l - 1], halfL[l - 1], c->pristine };
 	}
 	uint8_t nonceL[NLT][15];
 	uint32_t vh[NLT][8];

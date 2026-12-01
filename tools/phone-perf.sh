@@ -20,8 +20,8 @@
 set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
-REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; esac   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid) ;; *) echo "mode must be stat, record, both, full, fullmiss, ablate or tid"; exit 2;; esac
+REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
+case "$MODE" in stat|record|both|full|ablate|tid) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate or tid"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,]*|'') echo "sels must be a list like default,384,l1"; exit 2;; esac
 ts() { date '+%F %T'; }
@@ -29,10 +29,23 @@ SU=""
 for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 [ -n "$SU" ] || { echo "needs Android root (su): hardware counters are closed to apps (perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null))"; exit 1; }
 asroot() { timeout "$1" "$SU" -c "$2" </dev/null; }
-for p in /proc/[0-9]*; do
-	case "$(cat "$p/comm" 2>/dev/null)" in ccminer*) echo "another ccminer is running (pid ${p#/proc/}); stop it first"; exit 1;; esac
-done
-BIN=""; [ -x "$HOME/ccminer/ccminer-verus" ] && BIN="$HOME/ccminer/ccminer-verus"
+other_miner() { local p; for p in /proc/[0-9]*; do case "$(cat "$p/comm" 2>/dev/null)" in ccminer*) echo "${p#/proc/}"; return 0;; esac; done; return 1; }
+# verusProxy's watchdog (~/.termux/boot/verusproxy-setup, lock ~/.verusproxy/boot.lock) keeps the phone's miner running.
+# It checks every 60 s for a job under ~/verus-runs/, then stops the miner, writes ~/.verusproxy/miner.paused and
+# starts the miner again after the job. So with a live watchdog, wait for it (up to 180 s) instead of failing.
+VPW=/data/data/com.termux/files/home/.verusproxy
+if op=$(other_miner); then
+	wd=$(cat "$VPW/boot.lock/pid" 2>/dev/null)
+	if [ -n "$wd" ] && kill -0 "$wd" 2>/dev/null; then
+		echo "$(date '+%F %T') ccminer pid $op runs under the verusProxy watchdog (pid $wd): waiting for it to pause the miner"
+		for i in $(seq 36); do sleep 5; op=$(other_miner) || break; done
+		[ -f "$VPW/miner.paused" ] && echo "$(date '+%F %T') watchdog paused the miner ($VPW/miner.paused); it restarts it after this job"
+	fi
+fi
+if op=$(other_miner); then
+	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
+fi
+BIN=""; for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep-jt4 2>/dev/null | head -1)
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep 2>/dev/null | head -1)
 [ -x "${BIN:-}" ] || { echo "no benchmark binary found (run termux-install or a bench job first)"; exit 1; }
@@ -97,11 +110,13 @@ if [ "$MODE" = ablate ]; then
 	rm -rf "$AS"; exit 0
 fi
 
+# VERUS_* settings go to the environment in every mode (before 2026-11-30 only tid mode did, so stat / record
+# runs given VERUS_V23=1 measured 2.2)
+MA=(); for a in "$@"; do case "$a" in VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*) export "$a";; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
 if [ "$MODE" = tid ]; then
 	N=$(echo "$CPUS" | tr ',' '\n' | wc -l); M0=${CPUS%%,*}; export VERUS_PIN="$CPUS"   # thread i on the i-th listed CPU; the first is measured
 	case "$SELS" in default) PASSES=6;; *[!0-9]*) echo "tid mode: sels is the number of passes"; exit 2;; *) PASSES=$SELS;; esac
 	LOG="$HOME/verus-runs/perf-tid-miner.log"
-	MA=(); for a in "$@"; do case "$a" in VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*) export "$a";; *) MA+=("$a");; esac; done; set -- "${MA[@]}"
 	"$BIN" -a verus --benchmark -t "$N" --no-color --summary-interval="$SEC" "$@" > "$LOG" 2>&1 < /dev/null &
 	MP=$!; trap '[ -n "$MP" ] && kill "$MP" 2>/dev/null' EXIT
 	sleep 20; kill -0 "$MP" 2>/dev/null || { echo "miner did not start:"; tail -5 "$LOG"; exit 1; }

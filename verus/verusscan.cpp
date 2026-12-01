@@ -332,9 +332,9 @@ static void verus_scan_cpuinfo()
 static inline bool verus_sel_ok(long x)
 {
 #ifndef VERUS_ALL_VARIANTS
-	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417;   /* 2465 / 417: 2.3 testing aids */
+	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 3456 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440;   /* 16784768: 7552 + AES row table; 2465 / 417 / 7584 / 3456 / 2104704 / 4201856 / 12590464 / 14687616: 2.3 testing aids */
 #endif
-	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
+	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 3456 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
 }
 
 #ifdef VERUS_PERCORE
@@ -444,6 +444,23 @@ static int verus_sel_for_cpu(int cpu)
  * unset: on for Mongoose M3 / M4 / M5 (53:002-004), whose 64 KB L1D holds three key copies. 20-min sustained,
  * 2026-11-14: S9 (M3) 6.231 -> 6.360 MH/s, S10 (M4) 7.034 -> 7.110, S20 (M5) 7.071 -> 7.120. The S8's M2
  * (32 KB L1D) loses with it. Decided once per thread (threads are pinned). */
+/* VerusHash 2.3 on the Mongoose M2 (S8) with no VERUS_SEL set: the 7552 rounds with the case 0x18 remainders from one
+ * reciprocal per visit (SEL bit 25, 33561984). s8-e22501 CPU 4 (2026-12-01, 0097): 2598 -> 2559 cycles per hash,
+ * 890.2 -> 903.7 kH/s (+1.5%, four passes each). Eight workers, 20 min, outdoor pair: s8-9b3502 5231 -> 5261 kH/s
+ * (+0.6%, M2 threads +0.6%), s8-4e4f34 5302 -> 5316 (+0.3%, M2 threads +1.0%; three of its four runs). The A53 form (VERUS_SEL1=33817728)
+ * was flat (0099) and is not used. VERUS_SEL=7552 still runs the plain form. */
+static inline bool verus_m2_rcp18()
+{
+	static __thread int t = -1;
+	if (t < 0) {
+		t = 0;
+#ifdef VERUS_PERCORE
+		const int cpu = sched_getcpu();
+		if (!getenv("VERUS_SEL") && cpu >= 0 && cpu < 1024 && g_impl[cpu] == 0x53 && g_part[cpu] == 0x001) t = 1;
+#endif
+	}
+	return t == 1;
+}
 static inline bool verus_x3()
 {
 	static int env = -2;
@@ -552,15 +569,26 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 	const int NL = NLT;
 	constexpr int NX = NLT > 1 ? NLT - 1 : 1;   /* extra lanes (at least 1 so the arrays are valid) */
 	alignas(64) __m128i keyL[NX][VERUS_KEY_SIZE128 + 8];
+	/* testing aid (2026-12-01): VERUS_KOFF=N (0-127) puts the extra lanes' key copies in a 4 KB-aligned heap
+	 * block at N * 64 bytes instead of on the stack (the stack frame stays the same), to map L1d set conflicts */
+	__m128i (*keyLp)[VERUS_KEY_SIZE128 + 8] = keyL;
+	{
+		static int koff = -2;
+		if (koff == -2) { const char *e = getenv("VERUS_KOFF"); koff = (e && e[0]) ? atoi(e) : -1; if (koff > 127) koff = 127;
+			if (koff >= 0) applog(LOG_INFO, "VERUS_KOFF=%d: extra lanes' key copies at heap offset %d bytes (mod 4096: %d)", koff, koff * 64, (koff * 64) % 4096); }
+		static __thread unsigned char *kmem = NULL;
+		if (koff >= 0 && !kmem && posix_memalign((void **)&kmem, 4096, sizeof(keyL) + 8192)) kmem = NULL;
+		if (koff >= 0 && kmem) keyLp = (__m128i (*)[VERUS_KEY_SIZE128 + 8])(kmem + koff * 64);
+	}
 	alignas(64) __m128i gpL[NX][32], gpxL[NX][32];
 	alignas(16) uint8_t halfL[NX][64];
 	uint16_t fixrandL[NX][128] __attribute__((aligned(16))), fixrandexL[NX][32] __attribute__((aligned(16)));   /* 128: selector journal (SEL bit 2048) */
 	struct verus_lane L[NLT];
 	L[0] = (struct verus_lane){ c->data_key, c->fixrand, c->fixrandex, c->gp, c->gpx, c->blockhash_half, c->pristine };
 	for (int l = 1; l < NL; l++) {
-		memcpy(keyL[l - 1], c->data_key, VERUS_KEY_SIZE128 * sizeof(__m128i));
+		memcpy(keyLp[l - 1], c->data_key, VERUS_KEY_SIZE128 * sizeof(__m128i));
 		memcpy(halfL[l - 1], c->blockhash_half, 64);
-		L[l] = (struct verus_lane){ keyL[l - 1], fixrandL[l - 1], fixrandexL[l - 1], gpL[l - 1], gpxL[l - 1], halfL[l - 1], c->pristine };
+		L[l] = (struct verus_lane){ keyLp[l - 1], fixrandL[l - 1], fixrandexL[l - 1], gpL[l - 1], gpxL[l - 1], halfL[l - 1], c->pristine };
 	}
 	uint8_t nonceL[NLT][15];
 	uint32_t vh[NLT][8];
@@ -788,10 +816,32 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 7552: case 2467:   /* 7552's threaded form is two-lane only: 3 to 5 lanes use the 2467 form */
 				if (verus_x5()) { verus_v23_log(thr_id, 5, 2467); verus_scan_lanes<2467 | VERUS_V23, 5>(&c); }
 				else if (verus_x4()) { verus_v23_log(thr_id, 4, 2467); verus_scan_lanes<2467 | VERUS_V23, 4>(&c); }
+				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 33561984); verus_scan_lanes<33561984 | VERUS_V23>(&c); }
 				else if (sel == 7552) { verus_v23_log(thr_id, 2, 7552); verus_scan_lanes<7552 | VERUS_V23>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 2467); verus_scan_lanes<2467 | VERUS_V23, 3>(&c); }
 				else { verus_v23_log(thr_id, 2, 2467); verus_scan_lanes<2467 | VERUS_V23>(&c); }
 				break;
+			/* testing aid: 7552 with the branch-free case 0x0c (SEL bit 32), two lanes */
+			case 7584: verus_v23_log(thr_id, 2, 7584); verus_scan_lanes<7584 | VERUS_V23>(&c); break;
+			/* testing aid: 7552 with the shared dispatch (no per-case jumps, SEL bit 12 off), two lanes */
+			case 3456: verus_v23_log(thr_id, 2, 3456); verus_scan_lanes<3456 | VERUS_V23>(&c); break;
+			/* testing aid: 7552 with the case 0x0c *prandex load ahead of the divide (SEL bit 21), two lanes */
+			case 2104704: verus_v23_log(thr_id, 2, 2104704); verus_scan_lanes<2104704 | VERUS_V23>(&c); break;
+			/* testing aid: 7552 with FMOV for the case 0x0c remainder (SEL bit 22), two lanes */
+			case 4201856: verus_v23_log(thr_id, 2, 4201856); verus_scan_lanes<4201856 | VERUS_V23>(&c); break;
+			/* testing aid: 4201856 plus FMOV for the case 0x18 remainders (SEL bit 23), two lanes */
+			case 12590464: verus_v23_log(thr_id, 2, 12590464); verus_scan_lanes<12590464 | VERUS_V23>(&c); break;
+			/* testing aid: all small M2 changes together (0x0c load hoist + FMOV 0x0c / 0x18), two lanes */
+			case 14687616: verus_v23_log(thr_id, 2, 14687616); verus_scan_lanes<14687616 | VERUS_V23>(&c); break;
+			/* testing aid: 7552 with the first AES round of the buffer words from the row table (SEL bit 24), two lanes */
+			case 16784768: verus_v23_log(thr_id, 2, 16784768); verus_scan_lanes<16784768 | VERUS_V23>(&c); break;
+			/* testing aids: 7552 with the case 0x18 remainders from one reciprocal per visit (bit 25 every visit, bit 26 two+ divides) */
+			case 33561984: verus_v23_log(thr_id, 2, 33561984); verus_scan_lanes<33561984 | VERUS_V23>(&c); break;
+			case 67116416: verus_v23_log(thr_id, 2, 67116416); verus_scan_lanes<67116416 | VERUS_V23>(&c); break;
+			/* testing aid: 33561984 with the reciprocal on the signed dividend (SMULH, SEL bit 27) */
+			case 167779712: verus_v23_log(thr_id, 2, 167779712); verus_scan_lanes<167779712 | VERUS_V23>(&c); break;
+			/* testing aid: 33561984 with the 2.3 step masks formed during the first PMULL (SEL bit 28) */
+			case 301997440: verus_v23_log(thr_id, 2, 301997440); verus_scan_lanes<301997440 | VERUS_V23>(&c); break;
 			case 483: verus_v23_log(thr_id, 2, 483); verus_scan_lanes<483 | VERUS_V23>(&c); break;
 			case 419: if (verus_x4()) { verus_v23_log(thr_id, 4, 419); verus_scan_lanes<419 | VERUS_V23, 4>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 419); verus_scan_lanes<419 | VERUS_V23, 3>(&c); }
@@ -891,7 +941,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		 * and SEL N (128 = journal-free, i.e. the same algorithm as the default single-nonce loop) */
 		static int sel1 = -2;
 		if (sel1 == -2) { const char *e = getenv("VERUS_SEL1"); sel1 = -1; if (e && e[0]) { char *end; long x = strtol(e, &end, 10);
-			if (!*end && (x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304)) sel1 = (int)x;
+			if (!*end && (x == 787584 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304)) sel1 = (int)x;
 			else if (!*end && x == 0) sel1 = -3; } }   /* VERUS_SEL1=0: always the plain single-nonce loop */
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
@@ -918,6 +968,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 				switch (use1) {
 				case 396416: verus_scan_lanes<396416 | VERUS_V23, 1>(&c); break;
 				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
+				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
+				case 17040512: verus_scan_lanes<17040512 | VERUS_V23, 1>(&c); break;
+				case 33817728: verus_scan_lanes<33817728 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + case 0x18 reciprocal (SEL bit 25) */   /* testing aid: 263296 + AES row table (SEL bit 24) */
 				default:     verus_scan_lanes<128 | VERUS_V23, 1>(&c); break;
 				}
 				goto out;

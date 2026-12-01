@@ -9,6 +9,8 @@
 #           the original port_type (also on exit/kill). The only mode that changes anything.
 # watch N:  samples the role / cable type / device list every 2 s for N seconds (max 600) and prints
 #           every change, so someone can replug or flip a cable and see what the phone makes of it.
+# reboot:   reboots the phone 90 s after the job ends (so the runner can push the result first). Refuses when the
+#           uptime is under 15 min, so a re-run of the same job after the reboot can't loop.
 # Changes nothing: only reads files, dmesg and dumpsys (through su).
 set -u
 mode="${1:-snapshot}"; secs="${2:-120}"
@@ -27,6 +29,14 @@ state() { # one line: cable, port role, usb device ids
 	devs=$(R 'for d in /sys/bus/usb/devices/*; do [ -f $d/idVendor ] && printf "%s:%s " $(cat $d/idVendor) $(cat $d/idProduct); done')
 	echo "cable=${cab:-?} | ${role:-role ?} | usb=[${devs% }]"
 }
+if [ "$mode" = reboot ]; then
+	up=$(cut -d. -f1 /proc/uptime 2>/dev/null); [ -n "$up" ] || up=$(R 'cut -d. -f1 /proc/uptime' | tr -dc 0-9)
+	case "$up" in ''|*[!0-9]*) echo "RESULT: could not read the uptime, not rebooting"; exit 1;; esac
+	if [ "$up" -lt 900 ]; then echo "RESULT: uptime ${up} s is under 15 min, not rebooting again"; exit 0; fi
+	echo "RESULT: uptime ${up} s; rebooting in 90 s"
+	"$SU" -c "setsid sh -c 'sleep 90; setprop sys.powerctl reboot' </dev/null >/dev/null 2>&1 &" </dev/null
+	exit 0
+fi
 if [ "$mode" = kernel ]; then
 	echo "== uname"; R 'uname -a; cat /proc/version'
 	echo "== props"; R 'getprop | grep -E "ro.lineage|ro.build.(fingerprint|version.release|date|id)|ro.product.(device|model)|ro.boot.bootloader|ro.bootimage|ro.build.flavor"'

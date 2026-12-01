@@ -32,6 +32,9 @@
  * visits with at least two divide arms (decided at the entry, where the subround count is known). */
 #define VERUS_R18 33554432
 #define VERUS_R18T 67108864
+/* SEL bit 27, with bit 25 (reviewer, 2026-12-01): the same reciprocal on the signed dividend (SMULH, no abs / sign
+ * restore). Valid for the 0x18 divisors: (d & 0x1c) == 0x18 gives |d| >= 5, so m < 2^62 is a positive int64. */
+#define VERUS_R18S 134217728
 #endif
 
 #include <assert.h>
@@ -933,6 +936,15 @@ FORCE_INLINE uint64_t verus_fold_index(uint64_t selector)
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
+/* (int32_t)(n % d) as verus_rem_rcp, from SMULH on the signed n: q is the truncated quotient or one toward -inf;
+ * subtract b when r >= b (n >= 0) or r > 0 (n < 0) */
+FORCE_INLINE uint32_t verus_rem_srcp(int64_t n, uint64_t b, uint64_t m)
+{
+	const int64_t q = (int64_t)(((__int128)n * (int64_t)m) >> 64);
+	const int64_t r = (int64_t)((uint64_t)n - (uint64_t)q * b);
+	const int64_t limit = (int64_t)((b - 1) & ~(uint64_t)(n >> 63));
+	return (uint32_t)(r > limit ? r - (int64_t)b : r);
+}
 /* (int32_t)(a % d) for d != 0 with b = |d| and m = UINT64_MAX / b (VERUS_R18) */
 FORCE_INLINE uint32_t verus_rem_rcp(int64_t a, uint64_t b, uint64_t m)
 {
@@ -1546,7 +1558,7 @@ if (SEL & 2) {
 				onekey = _mm_xor_si128_emu(onekey, temp2); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(onekey); \
-				const __m128i modulo = ((SEL & VERUS_R18) || ((SEL & VERUS_R18T) && f_rm)) ? _mm_cvtsi32_si128((int32_t)verus_rem_rcp(dividend, f_rb, f_rm)) : \
+				const __m128i modulo = ((SEL & VERUS_R18) || ((SEL & VERUS_R18T) && f_rm)) ? _mm_cvtsi32_si128((int32_t)((SEL & VERUS_R18S) ? verus_rem_srcp(dividend, f_rb, f_rm) : verus_rem_rcp(dividend, f_rb, f_rm))) : \
 					(SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				acc = _mm_xor_si128_emu(modulo, acc); \
 				f_ok = onekey; \
@@ -2061,6 +2073,8 @@ template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void *
  * per visit (SEL bit 25: every visit; bit 26: visits with at least two divide arms) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL=167779712: 33561984 with the reciprocal on the signed dividend (SEL bit 27, SMULH) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

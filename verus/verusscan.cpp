@@ -945,7 +945,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		 * and SEL N (128 = journal-free, i.e. the same algorithm as the default single-nonce loop) */
 		static int sel1 = -2;
 		if (sel1 == -2) { const char *e = getenv("VERUS_SEL1"); sel1 = -1; if (e && e[0]) { char *end; long x = strtol(e, &end, 10);
-			if (!*end && (x == 787584 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304)) sel1 = (int)x;
+			if (!*end && (x == 787584 || x == 17040512 || x == 33817728 || x == 33950848 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304)) sel1 = (int)x;
 			else if (!*end && x == 0) sel1 = -3; } }   /* VERUS_SEL1=0: always the plain single-nonce loop */
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
@@ -974,6 +974,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
 				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
 				case 17040512: verus_scan_lanes<17040512 | VERUS_V23, 1>(&c); break;
+				case 33950848: verus_scan_lanes<33950848 | VERUS_V23, 1>(&c); break;   /* testing aid: 396416 (A55) + case 0x18 reciprocal (SEL bit 25) */
 				case 33817728: verus_scan_lanes<33817728 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + case 0x18 reciprocal (SEL bit 25) */   /* testing aid: 263296 + AES row table (SEL bit 24) */
 				default:     verus_scan_lanes<128 | VERUS_V23, 1>(&c); break;
 				}

@@ -2097,6 +2097,8 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=33950848: the A55's 396416 with the bit 25 reciprocal (2026-12-02) */
+template void verusclhash_port2_2_xN<1, (134272 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */

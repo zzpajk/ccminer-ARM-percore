@@ -604,7 +604,7 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 		}
 
 		constexpr int S0 = SEL & ~VERUS_V23;
-		Verus2hash_xN<NLT, ((NLT <= 2 || (NLT == 3 && (S0 == 3456 || S0 == 265600 || S0 == 419 || S0 == 2467 || ((SEL & VERUS_V23) && (S0 == 2465 || S0 == 417)))) || (NLT == 4 && (SEL & VERUS_V23) && (S0 == 419 || S0 == 2467)) || (NLT == 5 && (SEL & VERUS_V23) && S0 == 2467)) ? SEL : 0)>(hp, L, np);   /* 3/4 lanes: only these values are instantiated */
+		Verus2hash_xN<NLT, ((NLT <= 2 || (NLT == 3 && (S0 == 3456 || S0 == 265600 || S0 == 419 || S0 == 2467 || ((SEL & VERUS_V23) && (S0 == 2465 || S0 == 417 || S0 == 33556899 || S0 == 33554851)))) || (NLT == 4 && (SEL & VERUS_V23) && (S0 == 419 || S0 == 2467 || S0 == 33556899)) || (NLT == 5 && (SEL & VERUS_V23) && S0 == 2467)) ? SEL : 0)>(hp, L, np);   /* 3/4 lanes: only these values are instantiated */
 
 		for (int lane = 0; lane < NL; lane++) {
 			if (vh[lane][7] <= Htarg) {

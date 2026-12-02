@@ -1393,6 +1393,14 @@ if (SEL & 1) {
                 int64_t rounds = selector >> 61; // loop randomly between 1 and 8 times
                 __m128i *rc = prand;
                 __m128i onekey;
+                /* SEL bit 25 on the unfolded rounds (2467 / 419 forms, 2026-12-02): one reciprocal per visit, as in the
+                 * folded 7552 form; the divisor is the same in every round of the visit and is never zero here */
+                uint64_t r18_b = 1, r18_m = 0;
+                if ((SEL & VERUS_R18) && !VERUS_FOLD) {
+                        const int32_t d_ = (int32_t)(uint32_t)selector;
+                        r18_b = d_ < 0 ? 0 - (uint64_t)(int64_t)d_ : (uint64_t)d_;
+                        r18_m = UINT64_MAX / r18_b;
+                }
 
 //                do
 //                {
@@ -1435,7 +1443,7 @@ if (SEL & 2) {
                                         const int32_t divisor = (uint32_t)selector;
                                         const int64_t dividend = _mm_cvtsi128_si64(okd);
                                         asm(".global __use_realtime_division\n");
-                                        const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor));
+                                        const __m128i modulo = ((SEL & VERUS_R18) && !VERUS_FOLD) ? _mm_cvtsi32_si128((int32_t)verus_rem_rcp(dividend, r18_b, r18_m)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor));
                                         const __m128i accd = _mm_xor_si128_emu(modulo, acc);
                                         const __m128i tcl = _mm_load_si128_emu(rounds & 1 ? pbsf : pbuf);
                                         const __m128i addc = _mm_xor_si128_emu(onekey, tcl);
@@ -1454,7 +1462,7 @@ if (SEL & 2) {
   		                        const int32_t divisor = (uint32_t)selector;
                                         const int64_t dividend = _mm_cvtsi128_si64(onekey);
                                         asm(".global __use_realtime_division\n");
-                                        const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor));
+                                        const __m128i modulo = ((SEL & VERUS_R18) && !VERUS_FOLD) ? _mm_cvtsi32_si128((int32_t)verus_rem_rcp(dividend, r18_b, r18_m)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor));
                                         acc = _mm_xor_si128_emu(modulo, acc);
                                     }
                                     else
@@ -2098,6 +2106,11 @@ template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned
 template void verusclhash_port2_2_xN<4, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<5, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<4, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aids (2026-12-02): the case 0x18 reciprocal (SEL bit 25) in the unfolded lane forms: VERUS_SEL=33556899
+ * (2467, three or four lanes: M3 / M5 / A76) and 33554851 (419, three lanes: M4) */
+template void verusclhash_port2_2_xN<3, (2211 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<4, (2211 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<3, (163 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 128 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 134272 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

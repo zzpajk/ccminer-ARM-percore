@@ -24,7 +24,7 @@ VerusHash 2.3, measured on our own phones (all 8 cores, 20-minute runs, mean aft
 | Galaxy S20 | Exynos 990 | 6.50 MH/s |
 
 The S10 and S20 also held their speed in 3-hour runs (5.84 and 6.33 MH/s). 2.3 does more work per hash
-than 2.2, so every phone is roughly 10 to 15% slower than on 2.2. The unmodified miner has no 2.3, so
+than 2.2, so every phone is 10 to 16% slower than on 2.2. The unmodified miner has no 2.3, so
 there is no "before" column yet.
 
 <details>

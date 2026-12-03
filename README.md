@@ -23,8 +23,10 @@ Measured on our own phones (all 8 cores, 20-minute runs, against the unmodified 
 | Galaxy S10 | Exynos 9820 | 5.30 MH/s | 6.98 MH/s | +32% |
 | Galaxy S20 | Exynos 990 | 5.04 MH/s | 7.22 MH/s | +43% |
 
-Your numbers depend on the phone, its cooling and the room temperature. Other chips (Snapdragon, MediaTek)
-work too, but only the Exynos phones above were measured.
+These numbers come from phones set up to avoid thermal throttling: no case, heatsinks and active cooling.
+A phone in an ordinary case, or in a warm room, will throttle and reach less. Your numbers depend on the
+phone, its cooling and the room temperature. Other chips (Snapdragon, MediaTek) work too, but only the
+Exynos phones above were measured.
 
 ## What you need
 
@@ -34,6 +36,17 @@ work too, but only the Exynos phones above were measured.
 - A Verus wallet address and a pool to mine on.
 - Good cooling. Mining keeps every core at 100%: take the phone out of its case, and do not leave it
   charging on a bed or sofa. A hot phone slows itself down and wears its battery.
+
+## Safety and responsibility
+
+Mining runs every core at full load for hours and makes a lot of heat. In a phone or any device with a
+built-in battery, sustained heat can make the battery swell, and a swollen or damaged battery can catch
+fire. Watch the device's temperature, never mine unattended on or near anything that burns, and stop at
+once if the battery bulges or the device gets unusually hot.
+
+This software is provided as is, without any warranty (see `LICENSE.txt`). You use it entirely at your
+own risk. The authors accept no responsibility for damage to devices, batteries or property, for injury,
+or for any other loss that comes from using it. All responsibility lies with the person who runs it.
 
 ## Install in Termux (recommended)
 

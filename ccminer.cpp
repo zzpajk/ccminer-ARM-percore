@@ -3760,7 +3760,7 @@ int main(int argc, char *argv[])
 	parse_single_opt('q', argc, argv);
 
 	printf("***************************************************************\n");	
-	printf("*  %-59s*\n", "ccminer CPU: " PACKAGE_VERSION " for Verushash v2.2");
+	printf("*  %-59s*\n", "ccminer CPU: " PACKAGE_VERSION " for Verushash v2.2/v2.3");
 	printf("***************************************************************\n");	
 
         printf("Originally based on Christian Buchner and Christian H. project\n");

@@ -24,6 +24,11 @@ while [ $# -gt 0 ]; do case "$1" in
 	--no-upgrade) UPGRADE=0; shift;;
 	--no-build) BUILD=0; shift;;
 	--all-variants) ALLV="--all-variants"; shift;;   # test variants too (needs ~2.5 GB RAM: not on 4 GB phones)
+	--zipmix) ZIPB="${ZIPB:-} --zipmix"; shift;;   # also build ccminer-verus-zipmix (single-nonce Haraka as a zip network)
+	--v23br) ZIPB="${ZIPB:-} --v23br"; shift;;     # also build ccminer-verus-v23br (now the same code as the default)
+	--v23mask) ZIPB="${ZIPB:-} --v23mask"; shift;; # also build ccminer-verus-v23mask (the older 2.3 step mask form)
+	--tune=*) ZIPB="${ZIPB:-} $1"; shift;;        # also build ccminer-verus-tune-CPU (whole miner with -mtune=CPU instead of cortex-a53)
+	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;
 esac; done
@@ -102,6 +107,7 @@ chmod +x "$DIR/start-ccminer.sh" "$DIR/stop-ccminer.sh"
 [ "$BUILD" = 1 ] || { echo "Source is in $DIR (not built: --no-build)."; exit 0; }
 echo "[5/5] Building (several minutes)..."
 [ -x "$DIR/ccminer-verus" ] && cp -f "$DIR/ccminer-verus" "$DIR/ccminer-verus.old"
+for sb in ${ZIPB:-}; do bash "$DIR/build-verus.sh" "$sb" || echo "side build $sb failed"; done
 if bash "$DIR/build-verus.sh" ${ALLV:-}; then
 	echo
 	echo "Binary: $DIR/ccminer-verus  (built from $(git -C "$DIR" rev-parse --short HEAD))"

@@ -56,7 +56,7 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 		rs[l] = L[l].key; bf[l] = b; fr[l] = L[l].fixrand; fre[l] = L[l].fixrandex; gp[l] = L[l].gp; gpx[l] = L[l].gpx;
 	}
 #ifdef VERUS_FUSE
-	if (N == 2)
+	if (N == 2 && !(SEL & VERUS_V23))   /* the generated fuse code is 2.2 only */
 		verusclhash_port2_2_fuse2((__m128i *)rs[0], (__m128i *)rs[1], bf[0], bf[1], 511,
 				fr[0], fre[0], gp[0], gpx[0], fr[N - 1], fre[N - 1], gp[N - 1], gpx[N - 1], im);
 	else
@@ -71,6 +71,13 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 		haraka512_keyed_x2(hash[0], L[0].buf, L[0].key + (im[0] & 511), hash[N - 1], L[N - 1].buf, L[N - 1].key + (im[N - 1] & 511));
 	else if (N == 3 && (SEL & 256)) {
 		haraka512_keyed_x2(hash[0], L[0].buf, L[0].key + (im[0] & 511), hash[1], L[1].buf, L[1].key + (im[1] & 511));
+		haraka512_keyed(hash[N - 1], L[N - 1].buf, L[N - 1].key + (im[N - 1] & 511));
+	} else if (N == 4 && (SEL & 256)) {   /* four lanes: two pairs */
+		haraka512_keyed_x2(hash[0], L[0].buf, L[0].key + (im[0] & 511), hash[1], L[1].buf, L[1].key + (im[1] & 511));
+		haraka512_keyed_x2(hash[2], L[2].buf, L[2].key + (im[2] & 511), hash[N - 1], L[N - 1].buf, L[N - 1].key + (im[N - 1] & 511));
+	} else if (N == 5 && (SEL & 256)) {   /* five lanes: two pairs and a single */
+		haraka512_keyed_x2(hash[0], L[0].buf, L[0].key + (im[0] & 511), hash[1], L[1].buf, L[1].key + (im[1] & 511));
+		haraka512_keyed_x2(hash[2], L[2].buf, L[2].key + (im[2] & 511), hash[3], L[3].buf, L[3].key + (im[3] & 511));
 		haraka512_keyed(hash[N - 1], L[N - 1].buf, L[N - 1].key + (im[N - 1] & 511));
 	} else
 		for (int l = 0; l < N; l++) haraka512_keyed(hash[l], L[l].buf, L[l].key + (im[l] & 511));

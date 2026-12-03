@@ -1,6 +1,6 @@
 # ccminer-ARM-percore
 
-A Verus (VerusHash 2.2) CPU miner for ARM64 phones and boards, tuned per CPU core type.
+A Verus (VerusHash 2.3, and 2.2 before the switch) CPU miner for ARM64 phones and boards, tuned per CPU core type.
 
 Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-optimized), which is based on
 [monkins1010/ccminer (ARM)](https://github.com/monkins1010/ccminer/tree/ARM). No dev fee, no donation code.
@@ -12,19 +12,37 @@ Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-op
 - Shares are fully checked on the phone before they are sent, so the pool does not get "low difficulty" shares.
 - One-step install scripts for Termux and UserLAnd.
 
-Current version: **3.8.3-4-percore1** (shown when the miner starts).
+Current version: **3.8.3-4-percore2** (shown when the miner starts).
 
-Measured on our own phones (all 8 cores, 20-minute runs, against the unmodified miner built with the same compiler):
+VerusHash 2.3, measured on our own phones (all 8 cores, 20-minute runs, mean after the first 5 minutes):
 
-| Phone | Chip | Before | After | Gain |
+| Phone | Chip | VerusHash 2.3 |
+|---|---|---|
+| Galaxy S8 | Exynos 8895 | 5.36 MH/s |
+| Galaxy S9 | Exynos 9810 | 5.63 MH/s |
+| Galaxy S10 | Exynos 9820 | 5.85 MH/s |
+| Galaxy S20 | Exynos 990 | 6.50 MH/s |
+
+The S10 and S20 also held their speed in 3-hour runs (5.84 and 6.33 MH/s). 2.3 does more work per hash
+than 2.2, so every phone is 10 to 16% slower than on 2.2. The unmodified miner has no 2.3, so
+there is no "before" column yet.
+
+<details>
+<summary>VerusHash 2.2, for comparison (against the unmodified miner built with the same compiler)</summary>
+
+| Phone | Chip | Unmodified | This miner | Gain |
 |---|---|---|---|---|
 | Galaxy S8 | Exynos 8895 | 4.97 MH/s | 6.20 MH/s | +25% |
 | Galaxy S9 | Exynos 9810 | 4.64 MH/s | 6.36 MH/s | +37% |
 | Galaxy S10 | Exynos 9820 | 5.30 MH/s | 6.98 MH/s | +32% |
 | Galaxy S20 | Exynos 990 | 5.04 MH/s | 7.22 MH/s | +43% |
 
-Your numbers depend on the phone, its cooling and the room temperature. Other chips (Snapdragon, MediaTek)
-work too, but only the Exynos phones above were measured.
+</details>
+
+These numbers come from phones set up to avoid thermal throttling: no case, heatsinks and active cooling.
+A phone in an ordinary case, or in a warm room, will throttle and reach less. Your numbers depend on the
+phone, its cooling and the room temperature. Other chips (Snapdragon, MediaTek) work too, but only the
+Exynos phones above were measured.
 
 ## What you need
 
@@ -34,6 +52,17 @@ work too, but only the Exynos phones above were measured.
 - A Verus wallet address and a pool to mine on.
 - Good cooling. Mining keeps every core at 100%: take the phone out of its case, and do not leave it
   charging on a bed or sofa. A hot phone slows itself down and wears its battery.
+
+## Safety and responsibility
+
+Mining runs every core at full load for hours and makes a lot of heat. In a phone or any device with a
+built-in battery, sustained heat can make the battery swell, and a swollen or damaged battery can catch
+fire. Watch the device's temperature, never mine unattended on or near anything that burns, and stop at
+once if the battery bulges or the device gets unusually hot.
+
+This software is provided as is, without any warranty (see `LICENSE.txt`). You use it entirely at your
+own risk. The authors accept no responsibility for damage to devices, batteries or property, for injury,
+or for any other loss that comes from using it. All responsibility lies with the person who runs it.
 
 ## Install in Termux (recommended)
 
@@ -116,13 +145,17 @@ code it chose for its core, for example `Verus thread 6 on cpu 6: 3 nonce(s) per
 ## Check the speed without a pool
 
 ```bash
-~/ccminer/ccminer-verus -a verus --benchmark -t 8 --time-limit 60
+VERUS_V23=1 ~/ccminer/ccminer-verus -a verus --benchmark -t 8 --time-limit 60
 ```
+
+The benchmark has no pool job to read the version from, so `VERUS_V23=1` makes it measure 2.3
+(`VERUS_V23=0` measures 2.2).
 
 ## Update to the newest version
 
 Run the install script again. It keeps your `verus.conf`, and it keeps the previous program as
-`ccminer-verus.old` in case the new build fails.
+`ccminer-verus.old` in case the new build fails. **Versions before 3.8.3-4-percore2 have no VerusHash 2.3:
+once the network switches, every share they find is rejected, so update before the switch.**
 
 ```bash
 bash ~/termux-install.sh
@@ -150,22 +183,23 @@ bash ~/termux-install.sh
 
 ## How the per-core tuning works
 
-The hash (VerusHash 2.2) runs 32 rounds, and each round jumps to one of eight kinds of work chosen by
+The hash (VerusHash 2.2 and 2.3 alike) runs 32 rounds, and each round jumps to one of eight kinds of work chosen by
 the data itself. Different CPU cores struggle with different parts of that: big cores lose time when
 they guess the next jump wrong, small cores lose time waiting for one step to finish before the next.
 So the miner holds several versions of the hash code and gives each core the one that measured
 fastest on it.
 
-| Core type | Found in | Runs | Hashes per step |
-|---|---|---|---|
-| Cortex-A53 | S8 small cores | fold + batched restore (263296) | 1 |
-| Cortex-A55 | S9, S10, S20 small cores | lean + batched restore (396416) | 1 |
-| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 |
-| Mongoose M3 / M5 | S9, S20 big cores | lean (2467) | 3 |
-| Mongoose M4 | S10 big cores | standard (419) | 3 |
-| Cortex-A75 / A76 | S10, S20 middle cores | threaded (7552) | 2 |
-| Cortex-A73 | many 2017-2018 phones | standard, older form (384) | 2 |
-| Other 64-bit ARM | | general version (483) | 2 |
+| Core type | Found in | Runs | Hashes per step | On VerusHash 2.3 |
+|---|---|---|---|---|
+| Cortex-A53 | S8 small cores | fold + batched restore (263296) | 1 | same |
+| Cortex-A55 | S9, S10, S20 small cores | lean + batched restore (396416) | 1 | same |
+| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 | + shared divide (33561984) |
+| Mongoose M3 / M5 | S9, S20 big cores | lean (2467) | 3 | 4 hashes per step |
+| Mongoose M4 | S10 big cores | standard (419) | 3 | same |
+| Cortex-A75 | S10 middle cores | threaded (7552) | 2 | same |
+| Cortex-A76 | S20 middle cores | threaded (7552) | 2 | lean (2467), 4 hashes per step |
+| Cortex-A73 | many 2017-2018 phones | standard, older form (384) | 2 | same |
+| Other 64-bit ARM | | general version (483) | 2 | same |
 
 What the names mean:
 
@@ -180,11 +214,24 @@ What the names mean:
 - **Threaded:** lean, plus each round's work jumps straight to the next round's instead of returning
   to a central switch.
 - **Batched restore:** puts the key back four rounds at a time, which suits the small in-order cores.
+- **Shared divide (2.3, S8 big cores):** one of the eight kinds of work divides by a number; the S8's big
+  cores compute its reciprocal once and reuse it, which is faster than dividing every time.
+- **4 hashes per step (2.3):** on 2.3 the S9's and S20's big cores measured faster with a fourth hash in
+  flight; on 2.2 three stays best.
 
 You can see each thread's choice when the miner starts, for example
 `Verus thread 6 on cpu 6: 3 nonce(s) per step (SEL 2467)`. To force a version, set `VERUS_SEL`
 (or `VERUS_SELMAP` per core type) before starting. The normal build only contains the versions above;
 build with `--all-variants` to try the experimental ones.
+
+### VerusHash 2.3
+
+VerusHash 2.3 replaces 2.2 with solution version 9. The miner reads the solution version of each pool job
+and switches by itself: 2.2 up to version 8, 2.3 from version 9 on, so nothing needs changing when the
+network moves. Every per-core version above has a 2.3 form, and the per-core choices for 2.3 were measured
+on 2.3. `VERUS_V23=1` or `VERUS_V23=0` forces either one; the start log says which one each thread runs, for
+example `Verus thread 0: VerusHash 2.3 (solution version 9)`. The 2.3 hash loop is identical to the one in
+the VerusCoin daemon's development branch (miketout/VerusCoin, `dev`), and CI checks it bit for bit.
 
 ## For developers
 

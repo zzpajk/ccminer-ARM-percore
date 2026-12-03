@@ -19,6 +19,26 @@
 
 
 #include "haraka_portable.h"
+#ifndef VERUS_V23
+#define VERUS_V23 1048576   /* SEL bit 20, VerusHash 2.3 (as in verus_clhash.h) */
+/* SEL bit 24, 2.3 testing aid: the first AES round of a buffer word, aesenc(P, k) = AESMC(AESE(P, 0)) ^ k, takes
+ * AESMC(AESE(P, 0)) from the selector row (computed once per hash); rows are 128 bytes:
+ *   row[pi] = { P[pi], P[pi ^ 1], <2.3 step words>, T[pi], T[pi ^ 1], -, - },  T[x] = AESMC(AESE(P[x], 0))
+ * Used by case 0x10 (both chains) and the AES arm of case 0x14 (the buffer chain). */
+#define VERUS_V23AT 16777216
+/* SEL bits 25 / 26, 2.3 testing aids (reviewer, 2026-12-01): every divide arm of one case 0x18 visit uses the same
+ * divisor, so the folded 0x18 chain takes the remainder from one reciprocal m = UINT64_MAX / |d| per visit
+ * (q = umulh(|a|, m) is the quotient or one below it; one correction). Bit 25: on every visit. Bit 26: only on
+ * visits with at least two divide arms (decided at the entry, where the subround count is known). */
+#define VERUS_R18 33554432
+#define VERUS_R18T 67108864
+/* SEL bit 27, with bit 25 (reviewer, 2026-12-01): the same reciprocal on the signed dividend (SMULH, no abs / sign
+ * restore). Valid for the 0x18 divisors: (d & 0x1c) == 0x18 gives |d| >= 5, so m < 2^62 is a positive int64. */
+#define VERUS_R18S 134217728
+/* SEL bit 28, 2.3 testing aid (reviewer, 2026-12-01): in the 2.3 step, row[3] ^ rc and acc ^ rc are formed while the
+ * first PMULL runs, so only one EOR (and the lane DUP) sits between the two PMULLs instead of two */
+#define VERUS_V23EM 268435456
+#endif
 
 #include <assert.h>
 #include <string.h>
@@ -329,7 +349,125 @@ uint8x16_t _mm_aesenc_si128 (uint8x16_t a, uint8x16_t RoundKey)
 /* JOURNAL = true: the original code, which saves the old value of both key positions every round so
  * FixKey() can undo the mutations afterwards. JOURNAL = false (variant "pristine"): no saves; the caller
  * restores the touched positions from a pristine copy of the key instead (64 fewer vector stores per hash). */
-template<bool JOURNAL, bool PRE = false>
+/* VerusHash 2.3 (solution version 9+): every round ends with this step, after the case body (so it also sees
+ * the prand == prandex corner exactly as the reference does: both key words are read back from memory).
+ * Reference: hellcatz/verushash-node verushash_v2_3_upgrade, verusclhash_sv2_2_loop_port with v2_3 = true:
+ *   p, q, px, qx = buffer words (selector & 3) ^ 0, 1, 2, 3;  rc = (hi -1, lo round + 1)
+ *   clp = clmul(p ^ qx ^ *prand ^ *prandex);  clq = clmul(q ^ px ^ p ^ clp ^ rc);  acc ^= clp ^ clq ^ rc
+ * (clmul(x) = low half of x times high half of x, imm 0x10). */
+FORCE_INLINE __m128i verus_v23_step(__m128i acc, const uint64_t selector, const uint64_t i, const __m128i *pbuf_copy,
+		const __m128i *prand, const __m128i *prandex)
+{
+	const uint64_t pi = selector & 3;
+	const __m128i p = _mm_load_si128_emu(pbuf_copy + pi);
+	const __m128i q = _mm_load_si128_emu(pbuf_copy + (pi ^ 1));
+	const __m128i px = _mm_load_si128_emu(pbuf_copy + (pi ^ 2));
+	const __m128i qx = _mm_load_si128_emu(pbuf_copy + (pi ^ 3));
+	const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+	const __m128i addp = _mm_xor_si128_emu(_mm_xor_si128_emu(p, qx), _mm_xor_si128_emu(_mm_load_si128_emu(prand), _mm_load_si128_emu(prandex)));
+	const __m128i clp = _mm_clmulepi64_si128_emu(addp, addp, 0x10);
+	const __m128i p2 = _mm_xor_si128_emu(_mm_xor_si128_emu(p, clp), rcst);
+	const __m128i addq = _mm_xor_si128_emu(_mm_xor_si128_emu(q, px), p2);
+	const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+	return _mm_xor_si128_emu(acc, _mm_xor_si128_emu(_mm_xor_si128_emu(clp, clq), rcst));
+}
+
+/* The same step from a table built once per hash (verus_v23_table): pbuf_copy[4 + pi] = q ^ px ^ p and
+ * pbuf_copy[8 + j] = p ^ qx (only two distinct values: j = 0 for pi 0 / 3, 1 for pi 1 / 2). Then
+ *   clp = clmul(p ^ qx ^ *prand ^ *prandex);  t = clp ^ rc;  clq = clmul((q ^ px ^ p) ^ t);  acc ^= t ^ clq
+ * which is the reference step with 2 loads and 4 XORs fewer per round. */
+FORCE_INLINE void verus_v23_table(__m128i *pc)
+{
+	for (int pi = 0; pi < 4; pi++)
+		pc[4 + pi] = _mm_xor_si128_emu(_mm_xor_si128_emu(pc[pi ^ 1], pc[pi ^ 2]), pc[pi]);
+	pc[8] = _mm_xor_si128_emu(pc[0], pc[3]);
+	pc[9] = _mm_xor_si128_emu(pc[1], pc[2]);
+}
+FORCE_INLINE __m128i verus_v23_step_t(__m128i acc, const uint64_t selector, const uint64_t i, const __m128i *pbuf_copy,
+		const __m128i *prand, const __m128i *prandex)
+{
+	const uint64_t pi = selector & 3;
+	const __m128i pqx = _mm_load_si128_emu(pbuf_copy + 8 + ((pi ^ (pi >> 1)) & 1));
+	const __m128i qpxp = _mm_load_si128_emu(pbuf_copy + 4 + pi);
+	const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+	const __m128i addp = _mm_xor_si128_emu(pqx, _mm_xor_si128_emu(_mm_load_si128_emu(prand), _mm_load_si128_emu(prandex)));
+	const __m128i clp = _mm_clmulepi64_si128_emu(addp, addp, 0x10);
+	const __m128i t = _mm_xor_si128_emu(clp, rcst);
+	const __m128i addq = _mm_xor_si128_emu(qpxp, t);
+	const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+	return _mm_xor_si128_emu(acc, _mm_xor_si128_emu(t, clq));
+}
+/* verus_v23_step_t with the two key words the round just stored passed in registers (vpr / vpx = the last
+ * values stored to prand / prandex). When prand == prandex both reads see the same word, so their XOR is 0. */
+FORCE_INLINE __m128i verus_v23_step_r(__m128i acc, const uint64_t selector, const uint64_t i, const __m128i *pbuf_copy,
+		const __m128i vpr, const __m128i vpx, const bool same)
+{
+	const uint64_t pi = selector & 3;
+	const __m128i pqx = _mm_load_si128_emu(pbuf_copy + 8 + ((pi ^ (pi >> 1)) & 1));
+	const __m128i qpxp = _mm_load_si128_emu(pbuf_copy + 4 + pi);
+	const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+	const __m128i keep = vreinterpretq_s64_u64(vdupq_n_u64(same ? 0 : ~0ULL));
+	const __m128i addp = _mm_xor_si128_emu(pqx, vandq_s64(keep, _mm_xor_si128_emu(vpr, vpx)));
+	const __m128i clp = _mm_clmulepi64_si128_emu(addp, addp, 0x10);
+	const __m128i t = _mm_xor_si128_emu(clp, rcst);
+	const __m128i addq = _mm_xor_si128_emu(qpxp, t);
+	const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+	return _mm_xor_si128_emu(acc, _mm_xor_si128_emu(t, clq));
+}
+/* Lane code, 2.3: four 64-byte rows, one per selector & 3 (an outside review's suggestion, 2026-11-27):
+ *   row[pi] = { P[pi], P[pi ^ 1], P[pi] ^ P[pi ^ 3], P[pi] ^ P[pi ^ 1] ^ P[pi ^ 2] }
+ * The round's pbuf / pbsf are row[0] / row[1] and the step reads row[2] / row[3] (the verus_v23_table
+ * values): one row address per round, fixed offsets. 256 bytes per lane instead of 160. */
+FORCE_INLINE void verus_v23_rows(__m128i *pc, const __m128i *P)
+{
+	for (int pi = 0; pi < 4; pi++) {
+		pc[4 * pi] = P[pi]; pc[4 * pi + 1] = P[pi ^ 1];
+		pc[4 * pi + 2] = _mm_xor_si128_emu(P[pi], P[pi ^ 3]);
+		pc[4 * pi + 3] = _mm_xor_si128_emu(_mm_xor_si128_emu(P[pi], P[pi ^ 1]), P[pi ^ 2]);
+	}
+}
+FORCE_INLINE void verus_v23_rows_at(__m128i *pc, const __m128i *P)
+{
+	__m128i T[4];
+	for (int x = 0; x < 4; x++) T[x] = (__m128i)vaesmcq_u8(vaeseq_u8((uint8x16_t)P[x], (uint8x16_t){}));
+	for (int pi = 0; pi < 4; pi++) {
+		pc[8 * pi] = P[pi]; pc[8 * pi + 1] = P[pi ^ 1];
+		pc[8 * pi + 2] = _mm_xor_si128_emu(P[pi], P[pi ^ 3]);
+		pc[8 * pi + 3] = _mm_xor_si128_emu(_mm_xor_si128_emu(P[pi], P[pi ^ 1]), P[pi ^ 2]);
+		pc[8 * pi + 4] = T[pi]; pc[8 * pi + 5] = T[pi ^ 1];
+		pc[8 * pi + 6] = pc[8 * pi + 7] = _mm_setzero_si128();
+	}
+}
+FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m128i *row,
+		const __m128i vpr, const __m128i vpx, const bool same, const bool early = false)
+{
+	const __m128i pqx = _mm_load_si128_emu(row + 2);
+	const __m128i qpxp = _mm_load_si128_emu(row + 3);
+	const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+#ifndef VERUS_V23MASK
+	/* the XOR directly, and a (rarely taken) branch when both stores hit one slot. Measured on the S8
+	 * (s8-e22501 0040-0043): +1.8% over the mask form below, in both rounds. -DVERUS_V23MASK keeps the mask. */
+	__m128i addp = _mm_xor_si128_emu(pqx, _mm_xor_si128_emu(vpr, vpx));
+	if (__builtin_expect(same, 0)) { addp = pqx; __asm__ volatile("" : "+w"(addp)); }
+#else
+	const __m128i keep = vreinterpretq_s64_u64(vdupq_n_u64(same ? 0 : ~0ULL));
+	const __m128i addp = _mm_xor_si128_emu(pqx, vandq_s64(keep, _mm_xor_si128_emu(vpr, vpx)));
+#endif
+	const __m128i clp = _mm_clmulepi64_si128_emu(addp, addp, 0x10);
+	if (early) {
+		__m128i mask = _mm_xor_si128_emu(qpxp, rcst), base = _mm_xor_si128_emu(acc, rcst);
+		__asm__("" : "+w"(mask)); __asm__("" : "+w"(base));   /* keep the compiler from re-associating them */
+		const __m128i addq = _mm_xor_si128_emu(clp, mask);
+		const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+		return _mm_xor_si128_emu(_mm_xor_si128_emu(base, clp), clq);
+	}
+	const __m128i t = _mm_xor_si128_emu(clp, rcst);
+	const __m128i addq = _mm_xor_si128_emu(qpxp, t);
+	const __m128i clq = _mm_clmulepi64_si128_emu(addq, addq, 0x10);
+	return _mm_xor_si128_emu(acc, _mm_xor_si128_emu(t, clq));
+}
+/* V23 = true: VerusHash 2.3 (verus_v23_step at the end of every round). */
+template<bool JOURNAL, bool PRE = false, bool V23 = false>
 FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, uint16_t * __restrict fixrand, 
 										uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex)
 {
@@ -507,8 +645,9 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
 			}
 			else
 			{
-				*prand = VPRE_Y;
+				const __m128i tempb3 = VPRE_Y;   /* prand == prandex: the reference stores prandex first, so the prand store wins (VerusCoin verus_clhash) */
 				_mm_store_si128_emu(prandex, tempa2);
+				_mm_store_si128_emu(prand, tempb3);
 				const __m128i tempb4 = VPRE_B;
 				acc = _mm_xor_si128_emu(tempb4, acc);
 			}
@@ -538,8 +677,9 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
 			const __m128i tempa1 = VPRE_X;
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(acc, tempa1);
 
-			*prand = VPRE_Y;
+			const __m128i tempa4 = VPRE_Y;   /* prand == prandex: the reference stores prandex first, so the prand store wins (VerusCoin verus_clhash) */
 			*prandex = _mm_xor_si128_emu(tempa1, tempa2);
+			*prand = tempa4;
 			break;
 		}
 		case 0x14:
@@ -642,8 +782,9 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
 
 			const __m128i tempa1 = VPRE_X;
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(acc, tempa1);
-			*prand = VPRE_Y;
+			const __m128i tempa4 = VPRE_Y;   /* prand == prandex: the reference stores prandex first, so the prand store wins (VerusCoin verus_clhash) */
 			*prandex = _mm_xor_si128_emu(tempa1, tempa2);
+			*prand = tempa4;
 
 			break;
 		}
@@ -710,8 +851,9 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
                 }
 
 
-                *prand = _mm_xor_si128_emu(VPRE_Y, acc);
+                const __m128i tempa4 = _mm_xor_si128_emu(VPRE_Y, acc);   /* prand == prandex: the reference stores prandex first, so the prand store wins (VerusCoin verus_clhash) */
                 _mm_store_si128_emu(prandex, onekey);
+                *prand = tempa4;
                 break;
             }
 		default: 
@@ -738,7 +880,7 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
 		}
 		}
 
-   
+		if (V23) acc = verus_v23_step(acc, selector, i, pbuf_copy, prand, prandex);
 	}
 	return acc;
 }
@@ -804,6 +946,33 @@ FORCE_INLINE uint64_t verus_fold_index(uint64_t selector)
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
+/* (int32_t)(n % d) as verus_rem_rcp, from SMULH on the signed n: q is the truncated quotient or one toward -inf;
+ * subtract b when r >= b (n >= 0) or r > 0 (n < 0) */
+FORCE_INLINE uint32_t verus_rem_srcp(int64_t n, uint64_t b, uint64_t m)
+{
+	const int64_t q = (int64_t)(((__int128)n * (int64_t)m) >> 64);
+	const int64_t r = (int64_t)((uint64_t)n - (uint64_t)q * b);
+	const int64_t limit = (int64_t)((b - 1) & ~(uint64_t)(n >> 63));
+	return (uint32_t)(r > limit ? r - (int64_t)b : r);
+}
+/* (int32_t)(a % d) for d != 0 with b = |d| and m = UINT64_MAX / b (VERUS_R18) */
+FORCE_INLINE uint32_t verus_rem_rcp(int64_t a, uint64_t b, uint64_t m)
+{
+	const uint64_t ua = a < 0 ? 0 - (uint64_t)a : (uint64_t)a;
+	const uint64_t q = (uint64_t)(((unsigned __int128)ua * m) >> 64);
+	uint64_t r = ua - q * b;
+	r = r >= b ? r - b : r;
+	return (uint32_t)(a < 0 ? 0 - r : r);
+}
+/* the remainder into lane 0 of a vector, upper 96 bits zero: FMOV Sd, Wn (one instruction instead of MOVI + INS) */
+FORCE_INLINE __m128i verus_rem_fmov(uint32_t r)
+{
+#if defined(__aarch64__)
+	__m128i v; __asm__("fmov %s0, %w1" : "=w"(v) : "r"(r)); return v;
+#else
+	return _mm_cvtsi32_si128_emu((int32_t)r);
+#endif
+}
 template<int SEL, int FIXC = -1>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
@@ -838,6 +1007,12 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		}
 		__m128i *prand = (SEL & 8192) ? xprand : randomsource + ((SEL & 2048) ? ((selector >> 5) & keyMask) : (uint64_t)fixrand[i]);
 		__m128i *prandex = (SEL & 8192) ? xprandex : randomsource + ((SEL & 2048) ? ((selector >> 32) & keyMask) : (uint64_t)fixrandex[i]);
+		/* 2.3: the values this round stores, handed to the step in registers instead of reloaded (bit-exact:
+		 * when prand == prandex the step's *prand ^ *prandex is 0, see verus_v23_step_r) */
+		__m128i v23_pr = _mm_setzero_si128(), v23_px = _mm_setzero_si128();
+		(void)v23_pr; (void)v23_px;
+#define VST_PR(v) do { const __m128i vst_ = (v); _mm_store_si128_emu(prand, vst_); v23_pr = vst_; } while (0)
+#define VST_PX(v) do { const __m128i vst_ = (v); _mm_store_si128_emu(prandex, vst_); v23_px = vst_; } while (0)
 		if (!(SEL & 128)) {   /* bit 128: no journal, the caller restores from a pristine key copy */
 			g_prand[i] = *prand;
 			g_prandex[i] = *prandex;
@@ -846,8 +1021,8 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 
 		// select random start and order of pbuf processing
-		pbuf = (SEL & 8192) ? xpbuf : pbuf_copy + (selector & 3);
-		pbsf = (SEL & 8192) ? xpbsf : (SEL & 2048) ? pbuf_copy + ((selector & 3) ^ 1) : pbuf - selector_fudge;
+		pbuf = (SEL & 8192) ? xpbuf : (SEL & VERUS_V23) ? pbuf_copy + ((SEL & VERUS_V23AT) ? 8 : 4) * (selector & 3) : pbuf_copy + (selector & 3);
+		pbsf = (SEL & 8192) ? xpbsf : (SEL & VERUS_V23) ? pbuf + 1 : (SEL & 2048) ? pbuf_copy + ((selector & 3) ^ 1) : pbuf - selector_fudge;   /* 2.3: verus_v23_rows */
 		/* SEL bit 9 (512), "preload": every case starts by reading *prand, *prandex, *pbuf and *pbsf (before
 		 * any store of the round), so they are loaded here, BEFORE the unpredictable case jump. After a
 		 * mispredict the case then starts with its operands ready instead of waiting for the loads. */
@@ -885,12 +1060,13 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		/* Set only by the entry stubs of cases 0x14 / 0x18 (so nothing is added in front of the jump for the
 		 * other cases): entering at round r means R == r, so the last round's key word is prand + r. */
 		const __m128i *f_end = prand;              /* key word of the last round (round 0) */
+		uint64_t f_rb = 0, f_rm = 0;               /* VERUS_R18: |divisor| and its reciprocal (f_rm 0: use the divide) */
 		uint64_t f_aes = 0;                        /* AES arms executed so far in case 0x14 */
 		__m128i f_ok = acc;                        /* 'onekey' of the last round in case 0x18 */
 		/* index = case | rounds << 3, as lsr #58 + bfxil (two instructions in front of the table load) */
 		uint64_t fidx = ((selector >> 58) & ~(uint64_t)7) | ((selector >> 2) & 7);
 #if defined(__aarch64__)
-		if (VERUS_FOLD && (SEL & 2048) && FIXC < 0) {
+		if (VERUS_FOLD && ((SEL & 2048) || (SEL & 524288)) && FIXC < 0) {   /* SEL bit 19 (524288): this two-instruction index without bit 11's other changes (A53 test, 2026-11-30) */
 			__asm__("lsr %0, %1, #58\n\tbfxil %0, %1, #2, #3" : "=&r"(fidx) : "r"(selector));
 			if (fidx > 63) __builtin_unreachable();
 		}
@@ -912,9 +1088,9 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i P = _mm_load_si128_emu(pp);
 			const __m128i Q = _mm_load_si128_emu(pq);
 			acc = _mm_xor_si128_emu(acc, verus_light_f(_mm_xor_si128_emu(X, P), P, mk));
-			_mm_store_si128_emu(pb, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, X), X));
+			{ const __m128i vb_ = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, X), X); _mm_store_si128_emu(pb, vb_); v23_pr = vb_; }   /* (the 2.3 step only needs the XOR of both) */
 			acc = _mm_xor_si128_emu(acc, verus_light_f(_mm_xor_si128_emu(Y, Q), Q, mk + 4));
-			_mm_store_si128_emu(pa, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, Y), Y));
+			{ const __m128i va_ = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, Y), Y); _mm_store_si128_emu(pa, va_); v23_px = va_; }
 			break;
 		}
 		{
@@ -928,7 +1104,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i tempa2 = _mm_xor_si128_emu(tempa1, temp1);
 
 			const __m128i temp12 = VPRE_X;
-			_mm_store_si128_emu(prand, tempa2);
+			VST_PR(tempa2);
 
 			const __m128i temp22 = VPRE_B;
 			const __m128i add12 = _mm_xor_si128_emu(temp12, temp22);
@@ -936,7 +1112,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			acc = _mm_xor_si128_emu(clprod12, acc);
 
 			const __m128i tempb1 = _mm_mulhrs_epi16_emu(acc, temp12);
-			*prandex  = _mm_xor_si128_emu(tempb1, temp12);
+			VST_PX(_mm_xor_si128_emu(tempb1, temp12));
 			break;
 		}
 		VERUS_CASE8(4):
@@ -953,7 +1129,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i tempa2 = _mm_xor_si128_emu(tempa1, temp1);
 
 			const __m128i temp12 = VPRE_Y;
-			_mm_store_si128_emu(prandex, tempa2);
+			VST_PX(tempa2);
 
 			const __m128i temp22 = VPRE_S;
 			const __m128i add12 = _mm_xor_si128_emu(temp12, temp22);
@@ -961,7 +1137,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 			const __m128i tempb1 = _mm_mulhrs_epi16_emu(acc, temp12);
 			const __m128i tempb2 = _mm_xor_si128_emu(tempb1, temp12);
-			_mm_store_si128_emu(prand, tempb2);
+			VST_PR(tempb2);
 			break;
 		}
 		VERUS_CASE8(8):
@@ -975,7 +1151,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i tempa2 = _mm_xor_si128_emu(tempa1, temp1);
 
 			const __m128i temp12 = VPRE_X;
-			_mm_store_si128_emu(prand, tempa2);
+			VST_PR(tempa2);
 
 			const __m128i temp22 = VPRE_S;
 			const __m128i add12 = _mm_xor_si128_emu(temp12, temp22);
@@ -986,23 +1162,34 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 			const __m128i tempb1 = _mm_mulhrs_epi16_emu(acc, temp12);
 			const __m128i tempb2 = _mm_xor_si128_emu(tempb1, temp12);
-			_mm_store_si128_emu(prandex, tempb2);
+			VST_PX(tempb2);
 			break;
 		}
 		VERUS_CASE8(0xc):
 		{
 			const __m128i temp1 = VPRE_X;
 			const __m128i temp2 = VPRE_S;
+			/* SEL bit 21 (2097152, test 2026-11-30): load *prandex before the divide, so the load overlaps the
+			 * SDIV latency. Safe in both arms: nothing in this round stores before they read *prandex. */
+			const __m128i y0c = (SEL & 2097152) ? VPRE_Y : temp1;
 			const __m128i add1 = _mm_xor_si128_emu(temp1, temp2);
 
 			// cannot be zero here
 			const int32_t divisor = (uint32_t)selector;
 
 			acc = _mm_xor_si128_emu(add1, acc);
+			if (SEL & 2097152) __asm__ volatile("" : "+w"(acc) : "w"(y0c));   /* the divide waits on this, so the load is issued first */
 
 			const int64_t dividend = _mm_cvtsi128_si64_emu(acc);
                         asm(".global __use_realtime_division\n");
-			const __m128i modulo = _mm_cvtsi32_si128_emu(VERUS_ABL_MOD(dividend, divisor));
+			__m128i modulo;
+#if defined(__aarch64__)
+			if (SEL & 4194304) {   /* SEL bit 22 (test 2026-11-30): FMOV Sd, Wn puts the remainder in lane 0 and clears the rest */
+				const uint32_t r_ = (uint32_t)VERUS_ABL_MOD(dividend, divisor);
+				__asm__("fmov %s0, %w1" : "=w"(modulo) : "r"(r_));
+			} else
+#endif
+			modulo = _mm_cvtsi32_si128_emu(VERUS_ABL_MOD(dividend, divisor));
 			acc = _mm_xor_si128_emu(modulo, acc);
 
 			const __m128i tempa1 = _mm_mulhrs_epi16_emu(acc, temp1);
@@ -1010,27 +1197,26 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 			if (SEL & 32) {
 				/* SEL bit 5 (32): the 50/50 'dividend & 1' choice without a branch. Both arms are computed;
-				 * the two stores go to the same addresses in the same order as the arm taken, so the
+				 * both arms store prandex first and prand last, as the reference does, so the
 				 * prand == prandex corner stays identical:
 				 *   odd:  *prandex = tempa2; acc ^= clmul(Y ^ Q) ^ clmul(Q); *prand = mulhrs(acc, Y) ^ Y
-				 *   even: *prand = Y;        *prandex = tempa2;              acc ^= Q */
+				 *   even: *prandex = tempa2; *prand = Y;                     acc ^= Q */
 				const uint64_t odd = (uint64_t)dividend & 1;
-				const __m128i Y = VPRE_Y;
+				const __m128i Y = ((SEL & 2097152) ? y0c : VPRE_Y);
 				const __m128i Q = VPRE_B;
 				const uint64x2_t m = vdupq_n_u64(0 - odd);
 				const __m128i v = _mm_xor_si128_emu(Y, Q);
 				const __m128i fodd = _mm_xor_si128_emu(_mm_clmulepi64_si128_emu(v, v, 0x10), _mm_clmulepi64_si128_emu(Q, Q, 0x10));
 				acc = _mm_xor_si128_emu(acc, vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(fodd), vreinterpretq_u64_s64(Q))));
 				const __m128i lastodd = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, Y), Y);
-				__m128i *p1 = odd ? prandex : prand;
-				__m128i *p2 = odd ? prand : prandex;
-				_mm_store_si128_emu(p1, vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(tempa2), vreinterpretq_u64_s64(Y))));
-				_mm_store_si128_emu(p2, vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(lastodd), vreinterpretq_u64_s64(tempa2))));
+				/* both arms store prandex = tempa2 first, then prand (the reference order) */
+				VST_PX(tempa2);
+				VST_PR(vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(lastodd), vreinterpretq_u64_s64(Y))));
 			} else
 			if (dividend & 1)
 			{
-				const __m128i temp12 = VPRE_Y;
-				_mm_store_si128_emu(prandex, tempa2);
+				const __m128i temp12 = ((SEL & 2097152) ? y0c : VPRE_Y);
+				VST_PX(tempa2);
 
 				const __m128i temp22 = VPRE_B;
 				const __m128i add12 = _mm_xor_si128_emu(temp12, temp22);
@@ -1041,12 +1227,13 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 				const __m128i tempb1 = _mm_mulhrs_epi16_emu(acc, temp12);
 				const __m128i tempb2 = _mm_xor_si128_emu(tempb1, temp12);
-				_mm_store_si128_emu(prand, tempb2);
+				VST_PR(tempb2);
 			}
 			else
 			{
-				*prand = VPRE_Y;
-				_mm_store_si128_emu(prandex, tempa2);
+				const __m128i vy_last = ((SEL & 2097152) ? y0c : VPRE_Y);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+				VST_PX(tempa2);
+				VST_PR(vy_last);
 				const __m128i tempb4 = VPRE_B;
 				acc = _mm_xor_si128_emu(tempb4, acc);
 			}
@@ -1058,10 +1245,17 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i *rc = prand;
 			__m128i tmp;
 
-			__m128i temp1 = VPRE_S;
-			__m128i temp2 = VPRE_B;
-
-			AES2(temp1, temp2, 0);
+			__m128i temp1, temp2;
+			if ((SEL & VERUS_V23AT) && (SEL & VERUS_V23)) {   /* first round from the row: T ^ key */
+				temp1 = _mm_xor_si128_emu(_mm_load_si128_emu(pbuf + 5), rc[0]);
+				temp2 = _mm_xor_si128_emu(_mm_load_si128_emu(pbuf + 4), rc[1]);
+				temp1 = _mm_aesenc_si128(temp1, rc[2]);
+				temp2 = _mm_aesenc_si128(temp2, rc[3]);
+			} else {
+				temp1 = VPRE_S;
+				temp2 = VPRE_B;
+				AES2(temp1, temp2, 0);
+			}
 			MIX2_EMU(temp1, temp2);
 
 			AES2(temp1, temp2, 4);
@@ -1076,8 +1270,11 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			const __m128i tempa1 = VPRE_X;
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(acc, tempa1);
 
-			*prand = VPRE_Y;
-			*prandex = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = VPRE_Y;   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+
+			  VST_PX(_mm_xor_si128_emu(tempa1, tempa2));
+
+			  VST_PR(vy_last); }
 			break;
 		}
 		case VERUS_CASEL(0x14):
@@ -1182,8 +1379,9 @@ if (SEL & 1) {
 
 			const __m128i tempa1 = VPRE_X;
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(acc, tempa1);
-			*prand = VPRE_Y;
-			*prandex = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = VPRE_Y;   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+			  VST_PX(_mm_xor_si128_emu(tempa1, tempa2));
+			  VST_PR(vy_last); }
 
 			break;
 		}
@@ -1273,8 +1471,13 @@ if (SEL & 2) {
                 }
 
 
-                *prand = _mm_xor_si128_emu(VPRE_Y, acc);
-                _mm_store_si128_emu(prandex, onekey);
+                { const __m128i vy_last = _mm_xor_si128_emu(VPRE_Y, acc);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+
+
+                  VST_PX(onekey);
+
+
+                  VST_PR(vy_last); }
                 break;
             }
 		if (VERUS_FOLD) {
@@ -1284,7 +1487,14 @@ if (SEL & 2) {
 #define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); __asm__ volatile(""); goto verus_f14_##r;
 				VERUS_S14(7) VERUS_S14(6) VERUS_S14(5) VERUS_S14(4) VERUS_S14(3) VERUS_S14(2) VERUS_S14(1) VERUS_S14(0)
 #undef VERUS_S14
-#define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); __asm__ volatile(""); goto verus_f18_##r;
+#define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); \
+				if (SEL & (VERUS_R18 | VERUS_R18T)) { \
+					const int32_t d_ = (int32_t)(uint32_t)selector; \
+					f_rb = d_ < 0 ? 0 - (uint64_t)(int64_t)d_ : (uint64_t)d_; \
+					const uint64_t bits_ = (selector >> 28) & ((2ULL << (r)) - 1); \
+					f_rm = ((SEL & VERUS_R18) || (bits_ & (bits_ - 1))) ? UINT64_MAX / f_rb : 0; \
+				} \
+				__asm__ volatile(""); goto verus_f18_##r;
 				VERUS_S18(7) VERUS_S18(6) VERUS_S18(5) VERUS_S18(4) VERUS_S18(3) VERUS_S18(2) VERUS_S18(1) VERUS_S18(0)
 #undef VERUS_S18
 			}
@@ -1309,6 +1519,15 @@ if (SEL & 2) {
 				const __m128i add1 = _mm_xor_si128_emu(onekey, temp2); \
 				const __m128i clprod1 = _mm_clmulepi64_si128_emu(add1, add1, 0x10); \
 				acc = _mm_xor_si128_emu(clprod1, acc); \
+			} else if ((SEL & VERUS_V23AT) && (SEL & VERUS_V23)) { \
+				__m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbuf + 5 : pbuf + 4);   /* T of pbsf / pbuf */ \
+				const uint64_t roundidx = f_aes++ << 2; \
+				onekey = _mm_aesenc_si128(onekey, rc[roundidx]); \
+				temp2 = _mm_xor_si128_emu(temp2, rc[roundidx + 1]); \
+				onekey = _mm_aesenc_si128(onekey, rc[roundidx + 2]); \
+				temp2 = _mm_aesenc_si128(temp2, rc[roundidx + 3]); \
+				MIX2_EMU(onekey, temp2); \
+				acc = _mm_xor_si128_emu(acc, _mm_xor_si128_emu(onekey, temp2)); \
 			} else { \
 				__m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const uint64_t roundidx = f_aes++ << 2; \
@@ -1322,8 +1541,9 @@ if (SEL & 2) {
 			{
 				const __m128i tempa1 = VPRE_X;
 				const __m128i tempa2 = _mm_mulhrs_epi16_emu(acc, tempa1);
-				*prand = VPRE_Y;
-				*prandex = _mm_xor_si128_emu(tempa1, tempa2);
+				{ const __m128i vy_last = VPRE_Y;   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+				  VST_PX(_mm_xor_si128_emu(tempa1, tempa2));
+				  VST_PR(vy_last); }
 			}
 			break;
 #define VERUS_F18(r) verus_f18_##r: { \
@@ -1334,7 +1554,7 @@ if (SEL & 2) {
 				const __m128i okd = _mm_xor_si128_emu(onekey, td); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(okd); \
-				const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); \
+				const __m128i modulo = (SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				const __m128i accd = _mm_xor_si128_emu(modulo, acc); \
 				const __m128i tcl = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const __m128i addc = _mm_xor_si128_emu(onekey, tcl); \
@@ -1348,7 +1568,8 @@ if (SEL & 2) {
 				onekey = _mm_xor_si128_emu(onekey, temp2); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(onekey); \
-				const __m128i modulo = _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); \
+				const __m128i modulo = ((SEL & VERUS_R18) || ((SEL & VERUS_R18T) && f_rm)) ? _mm_cvtsi32_si128((int32_t)((SEL & VERUS_R18S) ? verus_rem_srcp(dividend, f_rb, f_rm) : verus_rem_rcp(dividend, f_rb, f_rm))) : \
+					(SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				acc = _mm_xor_si128_emu(modulo, acc); \
 				f_ok = onekey; \
 			} else { \
@@ -1361,8 +1582,9 @@ if (SEL & 2) {
 			} }
 			VERUS_F18(7) VERUS_F18(6) VERUS_F18(5) VERUS_F18(4) VERUS_F18(3) VERUS_F18(2) VERUS_F18(1) VERUS_F18(0)
 #undef VERUS_F18
-			*prand = _mm_xor_si128_emu(VPRE_Y, acc);
-			_mm_store_si128_emu(prandex, f_ok);
+			{ const __m128i vy_last = _mm_xor_si128_emu(VPRE_Y, acc);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
+			  VST_PX(f_ok);
+			  VST_PR(vy_last); }
 			break;
 		}
 		case VERUS_CASED(0): case VERUS_CASED(1): case VERUS_CASED(2): case VERUS_CASED(3):
@@ -1379,14 +1601,14 @@ if (SEL & 2) {
 			const __m128i tempa2 = _mm_xor_si128_emu(tempa1, temp2);
 
 			const __m128i tempa3 = VPRE_X;
-			_mm_store_si128_emu(prand, tempa2);
+			VST_PR(tempa2);
 
 			acc = _mm_xor_si128_emu(tempa3, acc);
 			const __m128i temp4 = VPRE_S;
 			acc = _mm_xor_si128(temp4, acc);
 			const __m128i tempb1 = _mm_mulhrs_epi16_emu(acc, tempa3);
 			const __m128i tempb2 = _mm_xor_si128_emu(tempb1, tempa3);
-			_mm_store_si128_emu(prandex, tempb2);
+			VST_PX(tempb2);
 			break;
 		}
 		default:
@@ -1396,7 +1618,13 @@ if (SEL & 2) {
 			goto verus_case_1c;
 		}
 
-   
+		/* SEL bit 20 (VERUS_V23): VerusHash 2.3. The goto dispatch (8192) runs cases 0x14 / 0x18 outside this
+		 * function and passes round 0, so it has no 2.3 form. */
+		static_assert(!((SEL & VERUS_V23) && (SEL & 8192)), "VerusHash 2.3 is not implemented for the goto dispatch");
+		/* (all 2.3 callers of this function are in verusclhash_port2_2_xN, whose pc has the table) */
+		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0);
+#undef VST_PR
+#undef VST_PX
 	}
 
 #undef VERUS_FOLD
@@ -1486,14 +1714,16 @@ if (SEL & 2) {
 	{ __m128i *p0 = rsl[l] + ((selv >> 5) & keyMask); \
 	  const __m128i tempa1 = _mm_load_si128_emu(p0); \
 	  const __m128i tempa2 = _mm_mulhrs_epi16_emu(ac[l], tempa1); \
-	  *p0 = _mm_load_si128_emu(prandex); \
+	  const __m128i vy_last = _mm_load_si128_emu(prandex);   /* prandex first, prand last (reference order) */ \
 	  *prandex = _mm_xor_si128_emu(tempa1, tempa2); \
+	  *p0 = vy_last; \
 	  f_aes = 0; } AFTER \
 	VERUS_GT_R18(P, l, A, a, 7) VERUS_GT_R18(P, l, A, a, 6) VERUS_GT_R18(P, l, A, a, 5) VERUS_GT_R18(P, l, A, a, 4) \
 	VERUS_GT_R18(P, l, A, a, 3) VERUS_GT_R18(P, l, A, a, 2) VERUS_GT_R18(P, l, A, a, 1) VERUS_GT_R18(P, l, A, a, 0) \
 	{ __m128i *p0 = rsl[l] + ((selv >> 5) & keyMask); \
-	  *p0 = _mm_xor_si128_emu(_mm_load_si128_emu(prandex), ac[l]); \
-	  _mm_store_si128_emu(prandex, f_ok); } AFTER
+	  const __m128i vy_last = _mm_xor_si128_emu(_mm_load_si128_emu(prandex), ac[l]);   /* prandex first (reference order) */ \
+	  _mm_store_si128_emu(prandex, f_ok); \
+	  *p0 = vy_last; } AFTER
 #define VERUS_GT_COPIES_0(P, l, A, AFTER) VERUS_GT_COPY(P, l, A, 0, AFTER)
 #define VERUS_GT_COPIES_1(P, l, A, AFTER) VERUS_GT_COPY(P, l, A, 0, AFTER) VERUS_GT_COPY(P, l, A, 1, AFTER)
 #define VERUS_GT_COPIES_2(P, l, A, AFTER) VERUS_GT_COPY(P, l, A, 0, AFTER) VERUS_GT_COPY(P, l, A, 1, AFTER) \
@@ -1556,19 +1786,24 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 	__m128i *rs[N];
 	uint16_t * __restrict fr[N], * __restrict fre[N];
 	__m128i *gp[N], *gpx[N];
-	__m128i pc[N][4];
+	alignas(64) __m128i pc[N][(SEL & VERUS_V23) ? ((SEL & VERUS_V23AT) ? 32 : 16) : 4];   /* 2.3: verus_v23_rows */
 	__m128i acc[N];
 #pragma clang loop unroll(full)
 	for (int l = 0; l < N; l++) {
 		const __m128i *a = (const __m128i *)buf[l];
 		rs[l] = (__m128i *)random[l];
 		fr[l] = fixrand_in[l]; fre[l] = fixrandex_in[l]; gp[l] = g_prand_in[l]; gpx[l] = g_prandex_in[l];
-		pc[l][0] = _mm_xor_si128(a[0], a[2]); pc[l][1] = _mm_xor_si128(a[1], a[3]); pc[l][2] = a[2]; pc[l][3] = a[3];
+		if (SEL & VERUS_V23) {
+			const __m128i P[4] = { _mm_xor_si128(a[0], a[2]), _mm_xor_si128(a[1], a[3]), a[2], a[3] };
+			if (SEL & VERUS_V23AT) verus_v23_rows_at(pc[l], P); else verus_v23_rows(pc[l], P);
+		} else {
+			pc[l][0] = _mm_xor_si128(a[0], a[2]); pc[l][1] = _mm_xor_si128(a[1], a[3]); pc[l][2] = a[2]; pc[l][3] = a[3];
+		}
 		acc[l] = _mm_load_si128_emu(rs[l] + (keyMask + 2));
 	}
 #if defined(__GNUC__)
 	if ((N == 1 || N == 2) && (SEL & 8192)) {
-		verus_goto_sel<N, SEL, ((N == 1 || N == 2) && (SEL & 8192)) ? ((SEL >> 14) & 3) : -1>::run(acc, rs, pc, (uint16_t *const *)fr, keyMask);
+		verus_goto_sel<N, SEL, ((N == 1 || N == 2) && (SEL & 8192)) ? ((SEL >> 14) & 3) : -1>::run(acc, rs, (const __m128i (*)[4])pc, (uint16_t *const *)fr, keyMask);   /* (never 2.3) */
 	} else
 	if ((N == 1 || N == 2) && (SEL & 4096)) {
 		/* SEL bit 12 (4096), "threaded": needs fold (1024). Every case body ends with its own copy of the
@@ -1818,13 +2053,62 @@ template void verusclhash_port2_2_xN<1, 672>(void **, const unsigned char **, ui
 template void verusclhash_port2_2_xN<3, 0>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<4, 0>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
+/* VerusHash 2.3 (SEL bit 20): the clhash values of the per-core defaults (7552 -> 7296, 2467 -> 2211, 419 -> 163,
+ * 483 -> 227, 384 -> 128; one lane 263296 -> 1152, 396416 -> 134272) and the plain fallbacks (two lanes 0, one lane 128) */
+template void verusclhash_port2_2_xN<2, 0 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 128 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 227 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 7296 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid (VERUS_SEL=7584): 7552 with the branch-free case 0x0c (SEL bit 32) */
+template void verusclhash_port2_2_xN<2, 7328 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aids (2026-11-30): VERUS_SEL=3456 (7552 with the shared dispatch instead of per-case jumps) and
+ * VERUS_SEL1=787584 (the A53's 263296 with the two-instruction fold index, SEL bit 19) */
+template void verusclhash_port2_2_xN<2, 3200 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=2104704 (7552 with the case 0x0c *prandex load ahead of the divide, SEL bit 21) */
+template void verusclhash_port2_2_xN<2, (7296 | 2097152) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=4201856 (7552 with FMOV for the case 0x0c remainder, SEL bit 22) */
+template void verusclhash_port2_2_xN<2, (7296 | 4194304) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=12590464 (4201856 plus FMOV for the case 0x18 remainders, SEL bit 23) */
+template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid: VERUS_SEL=14687616 (7552 with every small M2 change together: 0x0c load hoist, FMOV 0x0c and 0x18) */
+template void verusclhash_port2_2_xN<2, (7296 | 2097152 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid (2026-12-01): VERUS_SEL=16784768 / VERUS_SEL1=17040512, the M2 7552 and the A53 263296 with the
+ * first AES round of the buffer words taken from the row table (SEL bit 24, VERUS_V23AT) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aids (2026-12-01): VERUS_SEL=33561984 / 67116416, 7552 with the case 0x18 remainders from one reciprocal
+ * per visit (SEL bit 25: every visit; bit 26: visits with at least two divide arms) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL=167779712: 33561984 with the reciprocal on the signed dividend (SEL bit 27, SMULH) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL=301997440: 33561984 with the 2.3 step masks formed early (SEL bit 28) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */
+template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* four lanes (VERUS_X4=1, testing aid for the 64 KB-L1D big cores) */
+template void verusclhash_port2_2_xN<4, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<5, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<4, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, 128 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, 1152 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, 134272 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #ifdef VERUS_ABL_LANES_EXTRA   /* tests/verus_ablate.cpp only (timing experiments): more lanes of the SEL 419 rounds */
 #ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<4, 163>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<6, 163>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #endif
-/* BEGIN GENERATED x2fuse (tools/gen_fuse.py) */
+/* BEGIN GENERATED x2fuse (tools/gen_fuse.py; the prand == prandex store order of cases 0x0c / 0x10 / 0x14 / 0x18
+ * was fixed by hand afterwards, 2026-11-26: prandex first, prand last, as the reference) */
 #ifdef VERUS_ALL_VARIANTS   /* sorted hashing: measured slower on every core, test builds only */
 #include "verus_sort.h"
 uint64_t verus_sort_reduce(const __m128i *acc)
@@ -2158,8 +2442,11 @@ F_0_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -2416,8 +2703,11 @@ F_1_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -2672,8 +2962,11 @@ F_2_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -2759,8 +3052,11 @@ F_4_0:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	{
@@ -2814,8 +3110,11 @@ F_4_1:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	{
@@ -2867,8 +3166,11 @@ F_4_2:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	{
@@ -2921,8 +3223,11 @@ F_4_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	{
@@ -2948,8 +3253,11 @@ F_4_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -2979,8 +3287,11 @@ F_4_7:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	{
@@ -3215,8 +3526,11 @@ F_7_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -3385,8 +3699,9 @@ A_3:
 			}
 			else
 			{
-				*prandA = *prandexA;
-				_mm_store_si128_emu(prandexA, tempa2);
+				{ const __m128i vy_last = *prandexA;
+				  _mm_store_si128_emu(prandexA, tempa2);
+				  *prandA = vy_last; }
 				const __m128i tempb4 = _mm_load_si128_emu(pbufA);
 				accA = _mm_xor_si128_emu(tempb4, accA);
 			}
@@ -3417,8 +3732,11 @@ A_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
 
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandA = vy_last; }
 			
 	}
 	goto *nextB;
@@ -3498,8 +3816,9 @@ A_5:
 
 			const __m128i tempa1 = _mm_load_si128_emu(prandA);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accA, tempa1);
-			*prandA = *prandexA;
-			*prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexA;
+			  *prandexA = _mm_xor_si128_emu(tempa1, tempa2);
+			  *prandA = vy_last; }
 
 			
 	}
@@ -3567,8 +3886,13 @@ A_6:
                 }
 
 
-                *prandA = _mm_xor_si128_emu(*prandexA, accA);
-                _mm_store_si128_emu(prandexA, onekey);
+                { const __m128i vy_last = _mm_xor_si128_emu(*prandexA, accA);
+
+
+                  _mm_store_si128_emu(prandexA, onekey);
+
+
+                  *prandA = vy_last; }
                 
 	}
 	goto *nextB;
@@ -3713,8 +4037,9 @@ B_3:
 			}
 			else
 			{
-				*prandB = *prandexB;
-				_mm_store_si128_emu(prandexB, tempa2);
+				{ const __m128i vy_last = *prandexB;
+				  _mm_store_si128_emu(prandexB, tempa2);
+				  *prandB = vy_last; }
 				const __m128i tempb4 = _mm_load_si128_emu(pbufB);
 				accB = _mm_xor_si128_emu(tempb4, accB);
 			}
@@ -3745,8 +4070,11 @@ B_4:
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
 
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+
+			  *prandB = vy_last; }
 			
 	}
 	goto NEXT;
@@ -3826,8 +4154,9 @@ B_5:
 
 			const __m128i tempa1 = _mm_load_si128_emu(prandB);
 			const __m128i tempa2 = _mm_mulhrs_epi16_emu(accB, tempa1);
-			*prandB = *prandexB;
-			*prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			{ const __m128i vy_last = *prandexB;
+			  *prandexB = _mm_xor_si128_emu(tempa1, tempa2);
+			  *prandB = vy_last; }
 
 			
 	}
@@ -3895,8 +4224,13 @@ B_6:
                 }
 
 
-                *prandB = _mm_xor_si128_emu(*prandexB, accB);
-                _mm_store_si128_emu(prandexB, onekey);
+                { const __m128i vy_last = _mm_xor_si128_emu(*prandexB, accB);
+
+
+                  _mm_store_si128_emu(prandexB, onekey);
+
+
+                  *prandB = vy_last; }
                 
 	}
 	goto NEXT;
@@ -3954,6 +4288,25 @@ uint64_t verusclhash_port2_2(void * random, const unsigned char buf[64], uint64_
 uint64_t verusclhash_port2_2_nojournal(void * random, const unsigned char buf[64], uint64_t keyMask, uint16_t *  __restrict fixrand,
 		uint16_t * __restrict fixrandex) {
     __m128i  acc = verusclmul_repeat_port2_2_t<false>((__m128i *)random, (const __m128i *)buf, keyMask, fixrand, fixrandex, 0, 0);
+    acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
+    return precompReduction64_port(acc);
+}
+/* VerusHash 2.3 counterparts of the three single-nonce functions (verus_v23_step after every round) */
+uint64_t verusclhash_port2_3(void * random, const unsigned char buf[64], uint64_t keyMask, uint16_t *  __restrict fixrand, uint16_t * __restrict fixrandex,
+								 __m128i *g_prand, __m128i *g_prandex) {
+    __m128i  acc = verusclmul_repeat_port2_2_t<true, false, true>((__m128i *)random, (const __m128i *)buf, keyMask, fixrand, fixrandex, g_prand, g_prandex);
+    acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
+    return precompReduction64_port(acc);
+}
+uint64_t verusclhash_port2_3_nojournal(void * random, const unsigned char buf[64], uint64_t keyMask, uint16_t *  __restrict fixrand,
+		uint16_t * __restrict fixrandex) {
+    __m128i  acc = verusclmul_repeat_port2_2_t<false, false, true>((__m128i *)random, (const __m128i *)buf, keyMask, fixrand, fixrandex, 0, 0);
+    acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
+    return precompReduction64_port(acc);
+}
+uint64_t verusclhash_port2_3_nojournal_pre(void * random, const unsigned char buf[64], uint64_t keyMask, uint16_t *  __restrict fixrand,
+		uint16_t * __restrict fixrandex) {
+    __m128i  acc = verusclmul_repeat_port2_2_t<false, true, true>((__m128i *)random, (const __m128i *)buf, keyMask, fixrand, fixrandex, 0, 0);
     acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
     return precompReduction64_port(acc);
 }

@@ -12,7 +12,7 @@ Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-op
 - Shares are fully checked on the phone before they are sent, so the pool does not get "low difficulty" shares.
 - One-step install scripts for Termux and UserLAnd.
 
-Current version: **3.8.3-4-percore1** (shown when the miner starts).
+Current version: **3.8.3-4-percore2** (shown when the miner starts).
 
 VerusHash 2.3, measured on our own phones (all 8 cores, 20-minute runs, mean after the first 5 minutes):
 
@@ -154,7 +154,8 @@ The benchmark has no pool job to read the version from, so `VERUS_V23=1` makes i
 ## Update to the newest version
 
 Run the install script again. It keeps your `verus.conf`, and it keeps the previous program as
-`ccminer-verus.old` in case the new build fails.
+`ccminer-verus.old` in case the new build fails. **Versions before 3.8.3-4-percore2 have no VerusHash 2.3:
+once the network switches, every share they find is rejected, so update before the switch.**
 
 ```bash
 bash ~/termux-install.sh
@@ -182,22 +183,23 @@ bash ~/termux-install.sh
 
 ## How the per-core tuning works
 
-The hash (VerusHash 2.2) runs 32 rounds, and each round jumps to one of eight kinds of work chosen by
+The hash (VerusHash 2.2 and 2.3 alike) runs 32 rounds, and each round jumps to one of eight kinds of work chosen by
 the data itself. Different CPU cores struggle with different parts of that: big cores lose time when
 they guess the next jump wrong, small cores lose time waiting for one step to finish before the next.
 So the miner holds several versions of the hash code and gives each core the one that measured
 fastest on it.
 
-| Core type | Found in | Runs | Hashes per step |
-|---|---|---|---|
-| Cortex-A53 | S8 small cores | fold + batched restore (263296) | 1 |
-| Cortex-A55 | S9, S10, S20 small cores | lean + batched restore (396416) | 1 |
-| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 |
-| Mongoose M3 / M5 | S9, S20 big cores | lean (2467) | 3 |
-| Mongoose M4 | S10 big cores | standard (419) | 3 |
-| Cortex-A75 / A76 | S10, S20 middle cores | threaded (7552) | 2 |
-| Cortex-A73 | many 2017-2018 phones | standard, older form (384) | 2 |
-| Other 64-bit ARM | | general version (483) | 2 |
+| Core type | Found in | Runs | Hashes per step | On VerusHash 2.3 |
+|---|---|---|---|---|
+| Cortex-A53 | S8 small cores | fold + batched restore (263296) | 1 | same |
+| Cortex-A55 | S9, S10, S20 small cores | lean + batched restore (396416) | 1 | same |
+| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 | + shared divide (33561984) |
+| Mongoose M3 / M5 | S9, S20 big cores | lean (2467) | 3 | 4 hashes per step |
+| Mongoose M4 | S10 big cores | standard (419) | 3 | same |
+| Cortex-A75 | S10 middle cores | threaded (7552) | 2 | same |
+| Cortex-A76 | S20 middle cores | threaded (7552) | 2 | lean (2467), 4 hashes per step |
+| Cortex-A73 | many 2017-2018 phones | standard, older form (384) | 2 | same |
+| Other 64-bit ARM | | general version (483) | 2 | same |
 
 What the names mean:
 
@@ -212,6 +214,10 @@ What the names mean:
 - **Threaded:** lean, plus each round's work jumps straight to the next round's instead of returning
   to a central switch.
 - **Batched restore:** puts the key back four rounds at a time, which suits the small in-order cores.
+- **Shared divide (2.3, S8 big cores):** one of the eight kinds of work divides by a number; the S8's big
+  cores compute its reciprocal once and reuse it, which is faster than dividing every time.
+- **4 hashes per step (2.3):** on 2.3 the S9's and S20's big cores measured faster with a fourth hash in
+  flight; on 2.2 three stays best.
 
 You can see each thread's choice when the miner starts, for example
 `Verus thread 6 on cpu 6: 3 nonce(s) per step (SEL 2467)`. To force a version, set `VERUS_SEL`

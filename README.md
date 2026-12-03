@@ -1,6 +1,6 @@
 # ccminer-ARM-percore
 
-A Verus (VerusHash 2.2) CPU miner for ARM64 phones and boards, tuned per CPU core type.
+A Verus (VerusHash 2.3, and 2.2 before the switch) CPU miner for ARM64 phones and boards, tuned per CPU core type.
 
 Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-optimized), which is based on
 [monkins1010/ccminer (ARM)](https://github.com/monkins1010/ccminer/tree/ARM). No dev fee, no donation code.
@@ -14,14 +14,30 @@ Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-op
 
 Current version: **3.8.3-4-percore1** (shown when the miner starts).
 
-Measured on our own phones (all 8 cores, 20-minute runs, against the unmodified miner built with the same compiler):
+VerusHash 2.3, measured on our own phones (all 8 cores, 20-minute runs, mean after the first 5 minutes):
 
-| Phone | Chip | Before | After | Gain |
+| Phone | Chip | VerusHash 2.3 |
+|---|---|---|
+| Galaxy S8 | Exynos 8895 | 5.36 MH/s |
+| Galaxy S9 | Exynos 9810 | 5.63 MH/s |
+| Galaxy S10 | Exynos 9820 | 5.85 MH/s |
+| Galaxy S20 | Exynos 990 | 6.50 MH/s |
+
+The S10 and S20 also held their speed in 3-hour runs (5.84 and 6.33 MH/s). 2.3 does more work per hash
+than 2.2, so every phone is roughly 10 to 15% slower than on 2.2. The unmodified miner has no 2.3, so
+there is no "before" column yet.
+
+<details>
+<summary>VerusHash 2.2, for comparison (against the unmodified miner built with the same compiler)</summary>
+
+| Phone | Chip | Unmodified | This miner | Gain |
 |---|---|---|---|---|
 | Galaxy S8 | Exynos 8895 | 4.97 MH/s | 6.20 MH/s | +25% |
 | Galaxy S9 | Exynos 9810 | 4.64 MH/s | 6.36 MH/s | +37% |
 | Galaxy S10 | Exynos 9820 | 5.30 MH/s | 6.98 MH/s | +32% |
 | Galaxy S20 | Exynos 990 | 5.04 MH/s | 7.22 MH/s | +43% |
+
+</details>
 
 These numbers come from phones set up to avoid thermal throttling: no case, heatsinks and active cooling.
 A phone in an ordinary case, or in a warm room, will throttle and reach less. Your numbers depend on the
@@ -129,8 +145,11 @@ code it chose for its core, for example `Verus thread 6 on cpu 6: 3 nonce(s) per
 ## Check the speed without a pool
 
 ```bash
-~/ccminer/ccminer-verus -a verus --benchmark -t 8 --time-limit 60
+VERUS_V23=1 ~/ccminer/ccminer-verus -a verus --benchmark -t 8 --time-limit 60
 ```
+
+The benchmark has no pool job to read the version from, so `VERUS_V23=1` makes it measure 2.3
+(`VERUS_V23=0` measures 2.2).
 
 ## Update to the newest version
 
@@ -201,13 +220,12 @@ build with `--all-variants` to try the experimental ones.
 
 ### VerusHash 2.3
 
-VerusHash 2.3 is planned to replace 2.2 with solution version 9. The miner reads the solution version of
-each job and switches by itself: 2.2 up to version 8, 2.3 from version 9 on, so nothing needs changing
-when the network moves. Every per-core version above has a 2.3 form. To benchmark 2.3 before then, set
-`VERUS_V23=1` (`VERUS_V23=0` forces 2.2); the start log says which one each thread runs, for example
-`Verus thread 0: VerusHash 2.3 (solution version 0, forced by VERUS_V23)`. The 2.3 code follows the
-reference in hellcatz/verushash-node (branch `verushash_v2_3_upgrade`); the VerusCoin daemon has not
-published 2.3 yet, so the details may still change.
+VerusHash 2.3 replaces 2.2 with solution version 9. The miner reads the solution version of each pool job
+and switches by itself: 2.2 up to version 8, 2.3 from version 9 on, so nothing needs changing when the
+network moves. Every per-core version above has a 2.3 form, and the per-core choices for 2.3 were measured
+on 2.3. `VERUS_V23=1` or `VERUS_V23=0` forces either one; the start log says which one each thread runs, for
+example `Verus thread 0: VerusHash 2.3 (solution version 9)`. The 2.3 hash loop is identical to the one in
+the VerusCoin daemon's development branch (miketout/VerusCoin, `dev`), and CI checks it bit for bit.
 
 ## For developers
 

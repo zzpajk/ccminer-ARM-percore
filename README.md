@@ -12,7 +12,7 @@ Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-op
 - Shares are fully checked on the phone before they are sent, so the pool does not get "low difficulty" shares.
 - One-step install scripts for Termux and UserLAnd.
 
-Current version: **3.8.3-4-percore1** (shown when the miner starts).
+Current version: **3.8.3-4-percore2** (shown when the miner starts).
 
 Measured on our own phones (all 8 cores, 20-minute runs, against the unmodified miner built with the same compiler):
 

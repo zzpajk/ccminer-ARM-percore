@@ -281,7 +281,7 @@ jobs:
           for d in b-norm b-pgo; do
             objdump -d --no-show-raw-insn $d/ccminer > $d.dis
             echo "== $d" >> aes.txt
-            python3 tools/aes_pairs.py < $d.dis | sort -t= -k2 -nr | head -8 >> aes.txt
+            [ -f tools/aes_pairs.py ] && python3 tools/aes_pairs.py < $d.dis | sort -t= -k2 -nr | head -8 >> aes.txt
           done
           cat aes.txt
       - name: Benchmark normal vs PGO (1 thread, plain loop and two-nonce path, 3 alternating rounds)
@@ -374,9 +374,11 @@ jobs:
           sudo apt-get install -y clang lld make autoconf automake libtool pkg-config binutils git \
             libcurl4-openssl-dev libjansson-dev libssl-dev zlib1g-dev
       - name: Embedded patch matches this commit?
+        if: hashFiles('tools/embed_patch.sh') != ''   # main ships only the install scripts in tools/
         run: |
           bash tools/embed_patch.sh --check || echo "::warning title=ref-bench::embedded patch is stale (run: bash tools/embed_patch.sh)"
       - name: verus-ref-bench.sh, short run
+        if: hashFiles('tools/verus-ref-bench.sh') != ''   # main ships only the install scripts in tools/
         run: |
           set -o pipefail
           VERUS_WORK=$PWD/rb bash tools/verus-ref-bench.sh -d 5 -c 0 -v "baseline x2percorep" --no-ablate -t 1 2>&1 | tee rb.txt

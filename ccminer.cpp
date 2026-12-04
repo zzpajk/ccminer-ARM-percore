@@ -1985,6 +1985,13 @@ static void *miner_thread(void *userdata)
 			if (opt_algo == ALGO_DECRED || opt_algo == ALGO_WILDKECCAK /* getjob */)
 				work_done = true; // force "regen" hash
 			while (!work_done && time(NULL) >= (g_work_time + opt_scantime)) {
+				/* Verus: regenerate at once. Waiting here idled every thread for up to
+				 * ~0.6 s per scantime (~5% at the default -s 10), time the hashrate
+				 * display never saw because it only times scanhash. */
+				if (opt_algo == ALGO_EQUIHASH) {
+					extrajob = true;
+					break;
+				}
 				usleep(100*1000);
 				if (sleeptime > 4) {
 					extrajob = true;

@@ -1750,7 +1750,7 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 			work_set_target(work, sctx->job.diff / (128.0 * opt_difficulty));
 			break;
 		case ALGO_EQUIHASH:
-			equi_work_set_target(work, sctx->job.diff / opt_difficulty);
+			equi_work_set_target(work, sctx->job.diff / opt_difficulty, &sctx->job, opt_difficulty != 1.);
 			break;
 		default:
 			work_set_target(work, sctx->job.diff / opt_difficulty);

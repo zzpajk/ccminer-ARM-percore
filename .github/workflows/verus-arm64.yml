@@ -135,6 +135,10 @@ jobs:
             tests/verus_fullchecktest.cpp clplain.o hk.o hkp.o -o fullchecktest23
           ./fullchecktest23 200000 | tee -a difftest.txt
           grep -q 'fullchecktest 2.3.*PASS' difftest.txt
+          # mining.set_target: VERUS_EXACT_TARGET=1 mines the pool's exact 256-bit target (vs the one rebuilt from diff)
+          clang++ -O2 -std=gnu++11 -I. -DHAVE_CONFIG_H tests/verus_targettest.cpp equi/equi-stratum.cpp -ljansson -lpthread -o targettest
+          ./targettest 4096 | tee -a difftest.txt
+          grep -q 'targettest exact: PASS' difftest.txt
           # the lane code in 2.3 (SEL bit 20) against the single-nonce 2.3 loop: every value with a 2.3 form
           for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:396416 1:128; do
             n=${v%%:*}; f=${v#*:}

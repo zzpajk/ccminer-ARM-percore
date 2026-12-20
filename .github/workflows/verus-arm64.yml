@@ -272,16 +272,21 @@ jobs:
               ./configure.sh >/dev/null && make -j"$(nproc)" CPPFLAGS="$FL" >/dev/null 2>make.err || { tail -30 make.err; exit 1; } )
           }
           build b-norm ""
-          build b-inst "-fprofile-instr-generate"
+          # LLVM IR instrumentation (-fprofile-generate; the frontend -fprofile-instr-generate was used up to 2026-12-20),
+          # trained in VerusHash 2.3. The phones train on their own cores with tools/verus-pgo23.sh.
+          build b-inst "-fprofile-generate"
           # training: plain loop, two-nonce sel2 (this core's default), two-nonce x2 (Mongoose M1/M2 path)
           cd b-inst
+          export VERUS_V23=1
           LLVM_PROFILE_FILE=$PWD/p1.profraw VERUS_LANES=1 ./ccminer -a verus --benchmark -t 1 --time-limit 15 --no-color >/dev/null 2>&1
           LLVM_PROFILE_FILE=$PWD/p2.profraw ./ccminer -a verus --benchmark -t 1 --time-limit 15 --no-color >/dev/null 2>&1
           LLVM_PROFILE_FILE=$PWD/p3.profraw VERUS_SEL=0 ./ccminer -a verus --benchmark -t 1 --time-limit 10 --no-color >/dev/null 2>&1
           ls -la *.profraw
           llvm-profdata merge -o ../verus.profdata p1.profraw p2.profraw p3.profraw
           cd ..
-          build b-pgo "-fprofile-use=$PWD/verus.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+          unset VERUS_V23
+          build b-pgo "-fprofile-use=$PWD/verus.profdata"
+          grep -c 'warning:.*profile' b-pgo/make.err | sed 's/^/profile warnings: /' || true
           for d in b-norm b-pgo; do
             objdump -d --no-show-raw-insn $d/ccminer > $d.dis
             echo "== $d" >> aes.txt
@@ -294,7 +299,7 @@ jobs:
             order="b-norm b-pgo"; [ $((r % 2)) = 0 ] && order="b-pgo b-norm"
             for d in $order; do
               for p in plain twononce; do
-                e=""; [ $p = plain ] && e="VERUS_LANES=1"
+                e="VERUS_V23=1"; [ $p = plain ] && e="$e VERUS_LANES=1"
                 hs=$(env $e ./$d/ccminer -a verus --benchmark -t 1 --time-limit 20 --no-color 2>&1 | grep -E '^[0-9]+$' | tail -1)
                 echo "round $r $d $p ${hs:-NONE}" | tee -a pgo.txt
               done

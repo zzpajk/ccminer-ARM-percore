@@ -789,8 +789,6 @@ static bool verus_ovl_on(int thr_id, bool v23)
 		thr_id, verus_ovl_env, verus_ovl_env == 2 ? "branch-free 0x0c/0x14/0x18" : "reference branches", VERUS_OVL_LANES, v23 ? "2.3" : "2.2"); }
 	return verus_ovl_env > 0;
 }
-#else
-static inline bool verus_ovl_on(int, bool) { return false; }
 #endif
 #endif
 
@@ -886,7 +884,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			NULL,
 #endif
 			v23 };
+#if defined(VERUS_PRISTINE) && defined(__aarch64__)
 		if (c.pristine && verus_ovl_on(thr_id, v23)) { verus_scan_ovl(&c); goto out; }
+#endif
 		if (v23) {
 			/* VerusHash 2.3: the per-core defaults have a 2.3 form (SEL bit 20); any other VERUS_SEL value runs plain x2 */
 			switch (sel) {

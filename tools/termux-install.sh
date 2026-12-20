@@ -28,7 +28,8 @@ while [ $# -gt 0 ]; do case "$1" in
 	--v23br) ZIPB="${ZIPB:-} --v23br"; shift;;     # also build ccminer-verus-v23br (now the same code as the default)
 	--v23mask) ZIPB="${ZIPB:-} --v23mask"; shift;; # also build ccminer-verus-v23mask (the older 2.3 step mask form)
 	--tune=*) ZIPB="${ZIPB:-} $1"; shift;;        # also build ccminer-verus-tune-CPU (whole miner with -mtune=CPU instead of cortex-a53)
-	--pgo23) PGO23=1; shift;;                     # then tools/verus-pgo23.sh: ccminer-verus-control23 + ccminer-verus-pgo23 (IR PGO, trained here)
+	--pgo23) PGO23=1; shift;;
+	--pgo23-sel=*) PGO23=1; PGOSEL="${1#--pgo23-sel=}"; case "$PGOSEL" in ''|*[!0-9]*) echo "bad --pgo23-sel"; exit 2;; esac; shift;;   # also ccminer-verus-pgo23sel, big core trained with VERUS_SEL=N                     # then tools/verus-pgo23.sh: ccminer-verus-control23 + ccminer-verus-pgo23 (IR PGO, trained here)
 	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;
@@ -115,7 +116,7 @@ if bash "$DIR/build-verus.sh" ${ALLV:-}; then
 	echo "Benchmark: $DIR/ccminer-verus -a verus --benchmark -t $(grep -c ^processor /proc/cpuinfo) --time-limit 20"
 	echo "Start: $DIR/start-ccminer.sh   Stop: $DIR/stop-ccminer.sh   Watch: screen -r ccminer (detach: Ctrl-A D)"
 	echo "Tip: with root, su -c 'echo 0-7 > /dev/cpuset/foreground/cpus' lets Termux use all 8 CPUs in the background."
-	if [ "${PGO23:-0}" = 1 ]; then echo; bash "$DIR/tools/verus-pgo23.sh" || exit 1; fi
+	if [ "${PGO23:-0}" = 1 ]; then echo; bash "$DIR/tools/verus-pgo23.sh" 4 0 90 ${PGOSEL:-} || exit 1; fi
 else
 	[ -x "$DIR/ccminer-verus.old" ] && echo "Build failed; the previous binary is still at $DIR/ccminer-verus.old"
 	exit 1

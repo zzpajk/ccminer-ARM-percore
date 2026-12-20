@@ -15,7 +15,8 @@
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
 #            "x3N" (x33456) sets VERUS_X3=1 and VERUS_SEL=N: three nonces per step.
 #            "bin:NAME" (bin:verus-pgo23) runs ~/ccminer-test/ccminer-NAME (or ~/ccminer/ccminer-NAME) with its own per-core
-#            default: compares builds, e.g. bin:verus-control23,bin:verus-pgo23,bin:verus-pgo23,bin:verus-control23
+#            default: compares builds, e.g. bin:verus-control23,bin:verus-pgo23,bin:verus-pgo23,bin:verus-control23;
+#            "bin:NAME:N" runs that build with VERUS_SEL=N
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
 # Output per run: hashrate, counters per second and PER HASH (cycles, instructions, branch misses, cache
 # misses), IPC, branch-miss rate; then where the cycles go: by symbol, and the hottest instructions of the
@@ -51,7 +52,7 @@ if op=$(other_miner); then
 	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
 fi
 WANTBIN=""; for a in "$@"; do case "$a" in bin=*) WANTBIN=${a#bin=};; esac; done
-for s in $(echo "$SELS" | tr ',' ' '); do case "$s" in bin:*) binpath "${s#bin:}" >/dev/null || { echo "no binary ccminer-${s#bin:} in ~/ccminer-test or ~/ccminer"; exit 1; };; esac; done
+for s in $(echo "$SELS" | tr ',' ' '); do case "$s" in bin:*) b=${s#bin:}; b=${b%%:*}; binpath "$b" >/dev/null || { echo "no binary ccminer-$b in ~/ccminer-test or ~/ccminer"; exit 1; };; esac; done
 BIN=""; [ -n "$WANTBIN" ] && { BIN=$(binpath "$WANTBIN") || { echo "no binary ccminer-$WANTBIN in ~/ccminer-test or ~/ccminer"; exit 1; }; }
 [ -n "$BIN" ] || for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep-jt4 2>/dev/null | head -1)
@@ -236,8 +237,9 @@ record_pass() {
 for cpu in $(echo "$CPUS" | tr ',' ' '); do
 	echo "$ALLOWED" | grep -qx "$cpu" || { echo "$(ts) cpu$cpu is not in the allowed set, skipped"; continue; }
 	for sel in $(echo "$SELS" | tr ',' ' '); do
-		LOG="$TMPD/miner-cpu$cpu-$sel.log"; RB="$BIN"; case "$sel" in bin:*) RB=$(binpath "${sel#bin:}");; esac
+		LOG="$TMPD/miner-cpu$cpu-$sel.log"; RB="$BIN"; BSEL=""; case "$sel" in bin:*) b=${sel#bin:}; case "$b" in *:*) BSEL=${b#*:};; esac; RB=$(binpath "${b%%:*}");; esac
 		( unset VERUS_SEL VERUS_LANES VERUS_SEL1 VERUS_PRE1 VERUS_X3 VERUS_SELMAP VERUS_SORT
+		  [ -n "$BSEL" ] && export VERUS_SEL="$BSEL"
 		  case "$sel" in default|bin:*) ;; sort) export VERUS_SORT=1;; sort2) export VERUS_SORT=2;; l1) export VERUS_LANES=1;; s[0-9]*) export VERUS_SEL1="${sel#s}";; x3*) export VERUS_X3=1 VERUS_SEL="${sel#x3}";; *) export VERUS_SEL="$sel";; esac
 		  exec "$RB" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" ) > "$LOG" 2>&1 < /dev/null &
 		MP=$!

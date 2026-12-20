@@ -196,6 +196,15 @@ when the network moves. Every per-core version above has a 2.3 form. To benchmar
 reference in hellcatz/verushash-node (branch `verushash_v2_3_upgrade`); the VerusCoin daemon has not
 published 2.3 yet, so the details may still change.
 
+### Pool target (testing)
+
+Pools send the share target as a 256-bit number (`mining.set_target`). The miner turns it into a difficulty
+and rebuilds a target from that, which can come out a little stricter or looser than the pool's. Each new
+pool target is now logged next to the rebuilt one, for example
+`pool target 000000001dffffffffffffff.. is looser than rebuilt 000000001cffffffffffffff.. (-3.3333% hashes)`.
+`VERUS_EXACT_TARGET=1` mines against the pool's exact target instead (not with `--diff-factor` or
+`--diff-multiplier`). Pools that send only `mining.set_difficulty` are unaffected.
+
 ## For developers
 
 - `build-verus.sh` builds the miner in any checkout (`bash build-verus.sh`); the install scripts call it.

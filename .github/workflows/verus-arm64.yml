@@ -177,6 +177,14 @@ jobs:
           grep -q 'VerusHash 2.3' v23.log
           hs=$(grep -E '^[0-9]+$' v23.log | tail -1)
           echo "build-verus.sh VERUS_V23=1 ok, 1T ${hs:-NONE} H/s" | tee -a difftest.txt
+      - name: Worker accounting (--summary-interval)
+        run: |
+          # each summary must report every thread's interval rate (no zeros) and an Accounting line with CPU time
+          ./ccminer-verus -a verus --benchmark -t 2 --summary-interval=4 --time-limit 15 --no-color > acct.log 2>&1 || true
+          grep -E 'Summary:|Accounting:' acct.log
+          [ "$(grep -c 'Accounting: .*T1 cpu [0-9.]*% scan [0-9.]*% calls [0-9]* restarts' acct.log)" -ge 2 ]
+          if grep -E 'Summary: .*\| kH/s .*T[0-9] 0( |$)' acct.log; then echo 'a thread reported 0'; exit 1; fi
+          echo "accounting ok: $(grep -oE 'Summary: [0-9.]+ [kM]?H/s' acct.log | tail -1)" | tee -a difftest.txt
       - name: API JSON output (summary.json / threads.json over HTTP and the plain socket)
         run: |
           ./ccminer-verus -a verus --benchmark -t 2 -b 127.0.0.1:4068 --no-color > api-miner.log 2>&1 &

@@ -210,10 +210,11 @@ echo "$(ts) thermal: $(awk -v s="$sum" -v k="$cnt" -v ti="${T_IDLE:-0}" -v ts="$
 echo "$(ts) power: $(awk -v s="$sum" -v k="$cnt" -v p="$psum" -v n="$pcnt" 'BEGIN { h = k > 0 ? s / k : 0; w = n > 0 ? p / n / 1000 : 0
 	printf "battery_w=%.2f khs_per_w=%s (battery current only: ~0 while a charger feeds the phone directly)", w, (w > 0.3 ? sprintf("%.0f", h / w) : "n/a") }')"
 [ -n "$POOL" ] && { echo "$(ts) pool: $(grep -cE 'accepted: ' "$LOG") accepted-lines, last: $(grep -E 'accepted: ' "$LOG" | tail -1)"; grep -iE 'reject|stratum|diff|HASH CHECK' "$LOG" | tail -8
-	echo "$(ts) pool targets: $(grep -c 'pool target ' "$LOG") seen, $(grep -c 'pool target .* equals' "$LOG") equal to the rebuilt one, $(grep -c 'not sent' "$LOG") not-sent lines, exact mode ${VERUS_EXACT_TARGET:-0}"
+	echo "$(ts) pool targets: $(grep -c 'pool target ' "$LOG") seen, $(grep -c 'pool target .* equals' "$LOG") equal to the rebuilt one, $(grep -c 'share above the pool target, not sent' "$LOG") shares not sent (full hash above the pool target; the "not sent N" in Summary lines is the same running count), exact mode ${VERUS_EXACT_TARGET:-0}"
 	grep -E 'pool target ' "$LOG" | sort -k3 | uniq -f2 -c | sort -rn | head -10; }
 echo "$(ts) miner hashrate lines (first/last):"; grep -E 'Total:|Summary:' "$LOG" | sed -n '1p;$p'
 grep -q 'Summary:.*| kH/s T0' "$LOG" && { echo "$(ts) per-thread kH/s (--summary-interval, last 5):"; grep -oE 'Summary: .*' "$LOG" | tail -5; }
 grep -q 'Summary:.*| kH/s T0' "$LOG" && echo "$(ts) per-thread mean kH/s, summaries after the first 5: $(grep -oE 'Summary: .*' "$LOG" | awk 'NR > 5 { n++; for (i = 1; i <= NF; i++) if ($i ~ /^T[0-9]+$/) { s[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } }
 	END { if (!n) { print "n/a"; exit } for (j = 1; j <= m; j++) printf "%s %.1f ", nm[j], s[nm[j]] / n; printf "(%d summaries)", n }')"
+grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
 echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40

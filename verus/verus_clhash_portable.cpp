@@ -38,6 +38,10 @@
 /* SEL bit 28, 2.3 testing aid (reviewer, 2026-12-01): in the 2.3 step, row[3] ^ rc and acc ^ rc are formed while the
  * first PMULL runs, so only one EOR (and the lane DUP) sits between the two PMULLs instead of two */
 #define VERUS_V23EM 268435456
+/* SEL bit 29, 2.3 testing aid (user, 2026-12-20, "RCNEON"): the step's round constant rc = (hi -1, lo i + 1) lives in
+ * a NEON register for the whole hash and advances by one vector ADD per round ({1, 0}), shared by both lanes of a
+ * pair, instead of MOVI all-ones + MOV v.d[0], x per lane and round. Threaded dispatch (4096) and the plain loop. */
+#define VERUS_V23RC 536870912
 #endif
 
 #include <assert.h>
@@ -439,11 +443,12 @@ FORCE_INLINE void verus_v23_rows_at(__m128i *pc, const __m128i *P)
 	}
 }
 FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m128i *row,
-		const __m128i vpr, const __m128i vpx, const bool same, const bool early = false)
+		const __m128i vpr, const __m128i vpx, const bool same, const bool early = false,
+		const bool use_rcv = false, const __m128i rcv = __m128i{})
 {
 	const __m128i pqx = _mm_load_si128_emu(row + 2);
 	const __m128i qpxp = _mm_load_si128_emu(row + 3);
-	const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+	const __m128i rcst = use_rcv ? rcv : _mm_set_epi64x_emu((uint64_t)-1, i + 1);   /* SEL bit 29: from the caller */
 #ifndef VERUS_V23MASK
 	/* the XOR directly, and a (rarely taken) branch when both stores hit one slot. Measured on the S8
 	 * (s8-e22501 0040-0043): +1.8% over the mask form below, in both rounds. -DVERUS_V23MASK keeps the mask. */
@@ -977,7 +982,8 @@ template<int SEL, int FIXC = -1>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
 		uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex, uint64_t presel = 0,
-		__m128i *xprand = nullptr, __m128i *xprandex = nullptr, const __m128i *xpbuf = nullptr, const __m128i *xpbsf = nullptr)
+		__m128i *xprand = nullptr, __m128i *xprandex = nullptr, const __m128i *xpbuf = nullptr, const __m128i *xpbsf = nullptr,
+		const __m128i rcv = __m128i{})
 {
 	__m128i const *pbuf, *pbsf;
 
@@ -1622,7 +1628,8 @@ if (SEL & 2) {
 		 * function and passes round 0, so it has no 2.3 form. */
 		static_assert(!((SEL & VERUS_V23) && (SEL & 8192)), "VerusHash 2.3 is not implemented for the goto dispatch");
 		/* (all 2.3 callers of this function are in verusclhash_port2_2_xN, whose pc has the table) */
-		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0);
+		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0,
+			(SEL & VERUS_V23RC) != 0, rcv);
 #undef VST_PR
 #undef VST_PX
 	}
@@ -1811,7 +1818,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		 * no shared jump block to branch back to). Bodies are specialised per fold index; in front of the
 		 * jump there is only the index (fmov, lsr, bfxil), the rest of the round set-up runs after it. */
 #define VERUS_TH_NEXT(tab, l) { selv = (uint64_t)_mm_cvtsi128_si64_emu(acc[l]); goto *tab[verus_fold_index(selv)]; }
-#define VERUS_TH_BODY(P, l, t, AFTER) P##t: verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], selv); AFTER
+#define VERUS_TH_BODY(P, l, t, AFTER) P##t: verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], selv, nullptr, nullptr, nullptr, nullptr, rcv); AFTER
 #define VERUS_TH_LANE(P, l, AFTER) \
 		VERUS_TH_BODY(P, l, 0, AFTER) VERUS_TH_BODY(P, l, 1, AFTER) VERUS_TH_BODY(P, l, 2, AFTER) VERUS_TH_BODY(P, l, 3, AFTER) \
 		VERUS_TH_BODY(P, l, 4, AFTER) VERUS_TH_BODY(P, l, 7, AFTER) \
@@ -1838,6 +1845,11 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_53, &&verus_tb_54, &&verus_tb_7,
 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_61, &&verus_tb_62, &&verus_tb_7 };
 		uint64_t i = 0, selv;
+		/* SEL bit 29: the 2.3 round constant (hi -1, lo i + 1), one vector ADD per round for both lanes */
+		__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });
+		/* rc - {-1, 0}: {-1, 0} is one MOVI d (no literal load), opaque so the compiler keeps the SUB */
+		__m128i rcdec = vreinterpretq_s64_u64((uint64x2_t){ ~0ULL, 0 }); __asm__("" : "+w"(rcdec));
+#define VERUS_TH_RCINC if (SEL & VERUS_V23RC) rcv = vsubq_s64(rcv, rcdec);
 		/* the four buffer words of each lane live on the stack; keep their address in a register (sp cannot
 		 * be the base of a scaled-index load, the compiler would copy it in every round) */
 		const __m128i *pcb[N];
@@ -1845,8 +1857,8 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		for (int l = 0; l < N; l++) { pcb[l] = pc[l]; __asm__("" : "+r"(pcb[l])); }
 		VERUS_TH_NEXT(tab_a, 0)
 		/* after a lane-0 body: with two lanes the other lane's jump, with one lane the next round */
-#define VERUS_TH_AFTER_A { if (N == 2) VERUS_TH_NEXT(tab_b, N - 1) if (++i == 32) goto verus_th_done; VERUS_TH_NEXT(tab_a, 0) }
-#define VERUS_TH_AFTER_B { if (++i == 32) goto verus_th_done; VERUS_TH_NEXT(tab_a, 0) }
+#define VERUS_TH_AFTER_A { if (N == 2) VERUS_TH_NEXT(tab_b, N - 1) if (++i == 32) goto verus_th_done; VERUS_TH_RCINC VERUS_TH_NEXT(tab_a, 0) }
+#define VERUS_TH_AFTER_B { if (++i == 32) goto verus_th_done; VERUS_TH_RCINC VERUS_TH_NEXT(tab_a, 0) }
 		VERUS_TH_LANE(verus_ta_, 0, VERUS_TH_AFTER_A)
 		VERUS_TH_LANE(verus_tb_, N - 1, VERUS_TH_AFTER_B)
 	verus_th_done: ;
@@ -1855,6 +1867,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #undef VERUS_TH_LANE
 #undef VERUS_TH_AFTER_A
 #undef VERUS_TH_AFTER_B
+#undef VERUS_TH_RCINC
 	} else
 #endif
 #if defined(__aarch64__)
@@ -1946,6 +1959,18 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 			}
 #undef VERUS_F64_ROW
 #undef VERUS_F64_CASE
+		}
+	} else
+	if (SEL & VERUS_V23RC) {
+		/* SEL bit 29: the 2.3 round constant in a NEON register, shared by the lanes, one vector ADD per round */
+		__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });
+		__m128i rcdec = vreinterpretq_s64_u64((uint64x2_t){ ~0ULL, 0 }); __asm__("" : "+w"(rcdec));
+		for (uint64_t i = 0; i < 32; i++)
+		{
+#pragma clang loop unroll(full)
+			for (int l = 0; l < N; l++)
+				verus_round_port2_2<SEL>(acc[l], i, rs[l], pc[l], keyMask, fr[l], fre[l], gp[l], gpx[l], 0, nullptr, nullptr, nullptr, nullptr, rcv);
+			rcv = vsubq_s64(rcv, rcdec);
 		}
 	} else
 	for (uint64_t i = 0; i < 32; i++)
@@ -2087,6 +2112,9 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL=301997440: 33561984 with the 2.3 step masks formed early (SEL bit 28) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL=570432896 / VERUS_SEL1=537134208: 33561984 / 263296 with the 2.3 round constant in a NEON register (SEL bit 29) */
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

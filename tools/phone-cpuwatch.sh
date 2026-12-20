@@ -30,7 +30,7 @@ for o in "$@"; do
 	case "$o" in
 		VERUS_SELMAP=*)
 			case "${o#*=}" in ''|*[!0-9a-fA-F:=,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
-		VERUS_SEL=*|VERUS_SEL1=*|VERUS_LANES=*|VERUS_PRE1=*|VERUS_X3=*|VERUS_SORT=*|VERUS_V23=*)
+		VERUS_SEL=*|VERUS_SEL1=*|VERUS_LANES=*|VERUS_PRE1=*|VERUS_X3=*|VERUS_SORT=*|VERUS_V23=*|VERUS_EXACT_TARGET=*)
 			case "${o#*=}" in ''|*[!0-9]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
 		VERUS_PIN=*)   # miner thread i on the i-th listed CPU, e.g. VERUS_PIN=0,1,2,3,4,6,7 with -t 7
 			case "${o#*=}" in ''|*[!0-9,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
@@ -209,7 +209,9 @@ echo "$(ts) thermal: $(awk -v s="$sum" -v k="$cnt" -v ti="${T_IDLE:-0}" -v ts="$
 	printf "khs=%.1f tidle=%d tavg=%.1f tpeak=%d khs_per_c=%.1f khs_per_c_rise=%s throttled=%d/%d", h, ti, ta, tp, (ta > 0 ? h / ta : 0), (ta > ti ? sprintf("%.1f", h / (ta - ti)) : "n/a"), th, n }')"
 echo "$(ts) power: $(awk -v s="$sum" -v k="$cnt" -v p="$psum" -v n="$pcnt" 'BEGIN { h = k > 0 ? s / k : 0; w = n > 0 ? p / n / 1000 : 0
 	printf "battery_w=%.2f khs_per_w=%s (battery current only: ~0 while a charger feeds the phone directly)", w, (w > 0.3 ? sprintf("%.0f", h / w) : "n/a") }')"
-[ -n "$POOL" ] && { echo "$(ts) pool: $(grep -cE 'accepted: ' "$LOG") accepted-lines, last: $(grep -E 'accepted: ' "$LOG" | tail -1)"; grep -iE 'reject|stratum|diff|HASH CHECK' "$LOG" | tail -8; }
+[ -n "$POOL" ] && { echo "$(ts) pool: $(grep -cE 'accepted: ' "$LOG") accepted-lines, last: $(grep -E 'accepted: ' "$LOG" | tail -1)"; grep -iE 'reject|stratum|diff|HASH CHECK' "$LOG" | tail -8
+	echo "$(ts) pool targets: $(grep -c 'pool target ' "$LOG") seen, $(grep -c 'pool target .* equals' "$LOG") equal to the rebuilt one, $(grep -c 'not sent' "$LOG") not-sent lines, exact mode ${VERUS_EXACT_TARGET:-0}"
+	grep -E 'pool target ' "$LOG" | sort -k3 | uniq -f2 -c | sort -rn | head -10; }
 echo "$(ts) miner hashrate lines (first/last):"; grep -E 'Total:|Summary:' "$LOG" | sed -n '1p;$p'
 grep -q 'Summary:.*| kH/s T0' "$LOG" && { echo "$(ts) per-thread kH/s (--summary-interval, last 5):"; grep -oE 'Summary: .*' "$LOG" | tail -5; }
 grep -q 'Summary:.*| kH/s T0' "$LOG" && echo "$(ts) per-thread mean kH/s, summaries after the first 5: $(grep -oE 'Summary: .*' "$LOG" | awk 'NR > 5 { n++; for (i = 1; i <= NF; i++) if ($i ~ /^T[0-9]+$/) { s[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } }

@@ -4317,3 +4317,354 @@ uint64_t verusclhash_port2_2_nojournal_pre(void * random, const unsigned char bu
     acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
     return precompReduction64_port(acc);
 }
+
+#if defined(VERUS_X2) && defined(__aarch64__)
+/* ---- overlay sorted hashing (verus/verus_ovl.h, VERUS_OVL=1/2) ---- */
+#include "verus_ovl.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "haraka.h"
+#ifdef __cplusplus
+}
+#endif
+#include <arm_neon.h>
+
+size_t verus_ovl_bytes(void)
+{
+	return (size_t)(VERUS_OVL_KW + VERUS_OVL_LANES * VERUS_OVL_SLOTS) * 16      /* clean key + slots */
+		+ (size_t)VERUS_OVL_LANES * VERUS_OVL_KW * 2                            /* tables */
+		+ (size_t)VERUS_OVL_LANES * ((sizeof(struct verus_olane) + 63) & ~(size_t)63)
+		+ (size_t)VERUS_OVL_LANES * 64 + 64;                                      /* buffers */
+}
+
+void verus_ovl_setkey(struct verus_ovl *S, const __m128i *key)
+{
+	memcpy(S->base, key, VERUS_OVL_KW * 16);
+}
+
+void verus_ovl_init(struct verus_ovl *S, void *mem, const __m128i *key, int v23, int bf)
+{
+	unsigned char *p = (unsigned char *)mem;
+	S->base = (__m128i *)p; p += (size_t)(VERUS_OVL_KW + VERUS_OVL_LANES * VERUS_OVL_SLOTS) * 16;
+	uint16_t *offs = (uint16_t *)p; p += (size_t)VERUS_OVL_LANES * VERUS_OVL_KW * 2;
+	p = (unsigned char *)(((uintptr_t)p + 63) & ~(uintptr_t)63);
+	S->lane = (struct verus_olane *)p;
+	const size_t ls = (sizeof(struct verus_olane) + 63) & ~(size_t)63;
+	unsigned char *bufs = p + VERUS_OVL_LANES * ls;
+	memset(S->cnt, 0, sizeof(S->cnt));
+	S->v23 = v23; S->bf = bf;
+	verus_ovl_setkey(S, key);
+	for (int l = 0; l < VERUS_OVL_LANES; l++) {
+		struct verus_olane *s = (struct verus_olane *)(p + l * ls);
+		memset(s, 0, sizeof(*s));
+		s->off = offs + l * VERUS_OVL_KW;
+		for (int e = 0; e < VERUS_OVL_KW; e++) s->off[e] = (uint16_t)e;
+		s->slot0 = VERUS_OVL_KW + l * VERUS_OVL_SLOTS;
+		s->buf = bufs + l * 64;
+	}
+	/* lane structs are padded: index them through this stride */
+	static_assert(sizeof(struct verus_olane) % 16 == 0, "lane size");
+}
+
+FORCE_INLINE struct verus_olane *ovl_lane(struct verus_ovl *S, int id)
+{
+	const size_t ls = (sizeof(struct verus_olane) + 63) & ~(size_t)63;
+	return (struct verus_olane *)((unsigned char *)S->lane + id * ls);
+}
+
+void verus_ovl_start(struct verus_ovl *S, int id, const unsigned char *half64, const unsigned char *nonce15)
+{
+	struct verus_olane *s = ovl_lane(S, id);
+	unsigned char *b = s->buf;
+	memcpy(b, half64, 32);
+	memcpy(b + 47, b, 16); b[63] = b[0];
+	memcpy(b + 32, nonce15, 15);
+	const __m128i *a = (const __m128i *)b;
+	s->pc[0] = veorq_s64(a[0], a[2]); s->pc[1] = veorq_s64(a[1], a[3]); s->pc[2] = a[2]; s->pc[3] = a[3];
+	for (int pi = 0; pi < 4; pi++) {
+		s->mix[2 * pi] = veorq_s64(s->pc[pi], s->pc[pi ^ 3]);
+		s->mix[2 * pi + 1] = veorq_s64(veorq_s64(s->pc[pi ^ 1], s->pc[pi ^ 2]), s->pc[pi]);
+	}
+	s->acc = S->base[511 + 2];
+	s->i = 0;
+	const uint64_t c = ((uint64_t)vgetq_lane_s64(s->acc, 0) >> 2) & 7;
+	S->bk[c][S->cnt[c]++] = (uint8_t)id;
+}
+
+void verus_ovl_finish(struct verus_ovl *S, int id, unsigned char *hash)
+{
+	struct verus_olane *s = ovl_lane(S, id);
+	const uint64_t im = precompReduction64_port(_mm_xor_si128_emu(s->acc, _mm_cvtsi32_si128_emu(0x10000)));
+	unsigned char *b = s->buf;
+	memcpy(b + 47, &im, 8); memcpy(b + 55, &im, 8); memcpy(b + 63, &im, 1);
+	alignas(16) __m128i rk[40];
+	const uint16_t *off = s->off + (im & 511);
+	const __m128i *base = S->base;
+	for (int k = 0; k < 40; k++) rk[k] = base[off[k]];
+	haraka512_keyed(hash, b, (const u128 *)rk);
+	uint16_t *o = s->off;
+	for (uint32_t t = 0; t < s->n; t++) o[s->tch[t]] = s->tch[t];
+	s->n = 0;
+}
+
+/* remainder of a % d with C semantics (sign of a), from |d| and m = UINT64_MAX / |d| (one correction suffices) */
+FORCE_INLINE int32_t ovl_srem(int64_t a, uint64_t dsz, uint64_t m)
+{
+	const uint64_t sg = (uint64_t)(a >> 63);
+	const uint64_t az = ((uint64_t)a ^ sg) - sg;
+	const uint64_t q = (uint64_t)(((unsigned __int128)az * m) >> 64);
+	uint64_t r = az - q * dsz;
+	r -= dsz & (0 - (uint64_t)(r >= dsz));
+	return (int32_t)((r ^ sg) - sg);
+}
+
+FORCE_INLINE __m128i ovl_sel(uint64_t bit, __m128i whenSet, __m128i whenClear)
+{
+	const uint64x2_t m = vdupq_n_u64(0 - bit);
+	return vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(whenSet), vreinterpretq_u64_s64(whenClear)));
+}
+
+#define OVL_RD(e) (base[off[(e)]])
+#define OVL_WR(e, v) do { const __m128i v_ = (v); const uint64_t e_ = (e); uint32_t o_ = off[e_]; \
+	const uint32_t c_ = o_ < VERUS_OVL_KW; o_ = c_ ? slot0 + n : o_; tch[n] = (uint16_t)e_; n += c_; \
+	off[e_] = (uint16_t)o_; base[o_] = v_; } while (0)
+#define OVL_CLMUL(a) _mm_clmulepi64_si128_emu((a), (a), 0x10)
+
+/* one round of case C (0..7 = selector bits 2..4) for one hash; the reference loop with key word e read as
+ * base[off[e]] and written through a slot */
+template<int C, bool V23, bool BF>
+FORCE_INLINE void ovl_round(__m128i * __restrict base, struct verus_olane * __restrict s)
+{
+	__m128i acc = s->acc; const uint64_t i = s->i;
+	uint16_t * __restrict off = s->off; uint32_t n = s->n; const uint32_t slot0 = s->slot0; uint16_t * __restrict tch = s->tch;
+	const uint64_t selector = (uint64_t)vgetq_lane_s64(acc, 0);
+	const uint64_t er = (selector >> 5) & 511, ex = (selector >> 32) & 511;
+	const __m128i *pbuf = s->pc + (selector & 3);
+	const __m128i *pbsf = pbuf - (((selector & 1) << 1) - 1);
+	switch (C) {
+	case 0: {
+		const __m128i temp1 = OVL_RD(ex);
+		const __m128i add1 = _mm_xor_si128_emu(temp1, *pbsf);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(add1), acc);
+		const __m128i tempa2 = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp1), temp1);
+		const __m128i temp12 = OVL_RD(er);
+		OVL_WR(er, tempa2);
+		const __m128i add12 = _mm_xor_si128_emu(temp12, *pbuf);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(add12), acc);
+		OVL_WR(ex, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp12), temp12));
+		break; }
+	case 1: {
+		const __m128i temp1 = OVL_RD(er);
+		const __m128i temp2 = *pbuf;
+		const __m128i add1 = _mm_xor_si128_emu(temp1, temp2);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(add1), acc);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(temp2), acc);
+		const __m128i tempa2 = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp1), temp1);
+		const __m128i temp12 = OVL_RD(ex);
+		OVL_WR(ex, tempa2);
+		acc = _mm_xor_si128_emu(_mm_xor_si128_emu(temp12, *pbsf), acc);
+		OVL_WR(er, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp12), temp12));
+		break; }
+	case 2: {
+		const __m128i temp1 = OVL_RD(ex);
+		acc = _mm_xor_si128_emu(_mm_xor_si128_emu(temp1, *pbuf), acc);
+		const __m128i tempa2 = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp1), temp1);
+		const __m128i temp12 = OVL_RD(er);
+		OVL_WR(er, tempa2);
+		const __m128i temp22 = *pbsf;
+		const __m128i add12 = _mm_xor_si128_emu(temp12, temp22);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(add12), acc);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(temp22), acc);
+		OVL_WR(ex, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp12), temp12));
+		break; }
+	case 3: {
+		const __m128i temp1 = OVL_RD(er);
+		const int32_t divisor = (uint32_t)selector;
+		acc = _mm_xor_si128_emu(_mm_xor_si128_emu(temp1, *pbsf), acc);
+		const int64_t dividend = (int64_t)vgetq_lane_s64(acc, 0);
+		acc = _mm_xor_si128_emu(_mm_cvtsi32_si128_emu(dividend % divisor), acc);
+		const __m128i tempa2 = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp1), temp1);
+		const __m128i temp12 = OVL_RD(ex);
+		OVL_WR(ex, tempa2);
+		const __m128i temp22 = *pbuf;
+		if (BF) {
+			const __m128i acco = _mm_xor_si128_emu(_mm_xor_si128_emu(OVL_CLMUL(_mm_xor_si128_emu(temp12, temp22)), acc), OVL_CLMUL(temp22));
+			const __m128i rando = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acco, temp12), temp12);
+			const uint64_t odd = dividend & 1;
+			OVL_WR(er, ovl_sel(odd, rando, temp12));
+			acc = ovl_sel(odd, acco, _mm_xor_si128_emu(temp22, acc));
+		} else if (dividend & 1) {
+			acc = _mm_xor_si128_emu(OVL_CLMUL(_mm_xor_si128_emu(temp12, temp22)), acc);
+			acc = _mm_xor_si128_emu(OVL_CLMUL(temp22), acc);
+			OVL_WR(er, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp12), temp12));
+		} else {
+			OVL_WR(er, temp12);
+			acc = _mm_xor_si128_emu(temp22, acc);
+		}
+		break; }
+	case 4: {
+		__m128i temp1 = *pbsf, temp2 = *pbuf, tmp;
+		const uint64_t rc = er;
+#define OVL_AES2(s0, s1, k) \
+		s0 = _mm_aesenc_si128(s0, OVL_RD(rc + (k))); s1 = _mm_aesenc_si128(s1, OVL_RD(rc + (k) + 1)); \
+		s0 = _mm_aesenc_si128(s0, OVL_RD(rc + (k) + 2)); s1 = _mm_aesenc_si128(s1, OVL_RD(rc + (k) + 3));
+#define OVL_MIX2(s0, s1) tmp = _mm_unpacklo_epi32(s0, s1); s1 = _mm_unpackhi_epi32(s0, s1); s0 = tmp;
+		OVL_AES2(temp1, temp2, 0) OVL_MIX2(temp1, temp2)
+		OVL_AES2(temp1, temp2, 4) OVL_MIX2(temp1, temp2)
+		OVL_AES2(temp1, temp2, 8) OVL_MIX2(temp1, temp2)
+#undef OVL_AES2
+		acc = _mm_xor_si128_emu(_mm_xor_si128_emu(temp1, acc), temp2);
+		const __m128i tempa1 = OVL_RD(er);
+		const __m128i tempa3 = _mm_xor_si128_emu(tempa1, _mm_mulhrs_epi16_emu(acc, tempa1));
+		const __m128i tempa4 = OVL_RD(ex);
+		OVL_WR(ex, tempa3);
+		OVL_WR(er, tempa4);
+		break; }
+	case 5: {
+		uint64_t rounds = selector >> 61;
+		uint64_t rc = er, aesround = 0;
+		do {
+			const __m128i onekey = OVL_RD(rc); rc++;
+			const __m128i tA = (rounds & 1) ? *pbuf : *pbsf;
+			const __m128i tB = (rounds & 1) ? *pbsf : *pbuf;
+			const uint64_t bit = (selector >> (28 + rounds)) & 1;
+			if (BF) {
+				const __m128i clA = OVL_CLMUL(_mm_xor_si128_emu(onekey, tA));
+				const uint64_t ri = aesround << 2;
+				__m128i ok = _mm_aesenc_si128(onekey, OVL_RD(rc + ri)), t2 = _mm_aesenc_si128(tB, OVL_RD(rc + ri + 1));
+				ok = _mm_aesenc_si128(ok, OVL_RD(rc + ri + 2)); t2 = _mm_aesenc_si128(t2, OVL_RD(rc + ri + 3));
+				const __m128i mixed = _mm_xor_si128_emu(_mm_unpacklo_epi32(ok, t2), _mm_unpackhi_epi32(ok, t2));
+				acc = _mm_xor_si128_emu(acc, ovl_sel(bit, clA, mixed));
+				aesround += bit ^ 1;
+			} else if (bit) {
+				acc = _mm_xor_si128_emu(OVL_CLMUL(_mm_xor_si128_emu(onekey, tA)), acc);
+			} else {
+				const uint64_t ri = aesround++ << 2;
+				__m128i ok = _mm_aesenc_si128(onekey, OVL_RD(rc + ri)), t2 = _mm_aesenc_si128(tB, OVL_RD(rc + ri + 1));
+				ok = _mm_aesenc_si128(ok, OVL_RD(rc + ri + 2)); t2 = _mm_aesenc_si128(t2, OVL_RD(rc + ri + 3));
+				acc = _mm_xor_si128_emu(_mm_xor_si128_emu(_mm_unpacklo_epi32(ok, t2), acc), _mm_unpackhi_epi32(ok, t2));
+			}
+		} while (rounds--);
+		const __m128i tempa1 = OVL_RD(er);
+		const __m128i tempa3 = _mm_xor_si128_emu(tempa1, _mm_mulhrs_epi16_emu(acc, tempa1));
+		const __m128i tempa4 = OVL_RD(ex);
+		OVL_WR(ex, tempa3);
+		OVL_WR(er, tempa4);
+		break; }
+	case 6: {
+		uint64_t rounds = selector >> 61;
+		uint64_t rc = er;
+		__m128i onekey = _mm_setzero_si128();
+		const int32_t divisor = (uint32_t)selector;
+		const uint64_t dsg = (uint64_t)((int64_t)divisor >> 63);
+		const uint64_t dsz = ((uint64_t)(int64_t)divisor ^ dsg) - dsg;
+		const uint64_t m = BF ? ~(uint64_t)0 / dsz : 0;
+		do {
+			const __m128i k = OVL_RD(rc); rc++;
+			const __m128i tA = (rounds & 1) ? *pbuf : *pbsf;
+			const __m128i tB = (rounds & 1) ? *pbsf : *pbuf;
+			const uint64_t bit = (selector >> (28 + rounds)) & 1;
+			if (BF) {
+				const __m128i okA = _mm_xor_si128_emu(k, tA);
+				const __m128i accA = _mm_xor_si128_emu(_mm_cvtsi32_si128_emu(ovl_srem((int64_t)vgetq_lane_s64(okA, 0), dsz, m)), acc);
+				const __m128i okB = OVL_CLMUL(_mm_xor_si128_emu(k, tB));
+				const __m128i accB = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, okB), acc);
+				acc = ovl_sel(bit, accA, accB);
+				onekey = ovl_sel(bit, okA, okB);
+			} else if (bit) {
+				onekey = _mm_xor_si128_emu(k, tA);
+				const int64_t dividend = (int64_t)vgetq_lane_s64(onekey, 0);
+				acc = _mm_xor_si128_emu(_mm_cvtsi32_si128_emu(dividend % divisor), acc);
+			} else {
+				onekey = OVL_CLMUL(_mm_xor_si128_emu(k, tB));
+				acc = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, onekey), acc);
+			}
+		} while (rounds--);
+		const __m128i tempa3 = OVL_RD(ex);
+		const __m128i tempa4 = _mm_xor_si128_emu(tempa3, acc);
+		OVL_WR(ex, onekey);
+		OVL_WR(er, tempa4);
+		break; }
+	default: {
+		const __m128i temp1 = *pbuf;
+		const __m128i temp2 = OVL_RD(ex);
+		acc = _mm_xor_si128_emu(OVL_CLMUL(_mm_xor_si128_emu(temp1, temp2)), acc);
+		const __m128i tempa2 = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, temp2), temp2);
+		const __m128i tempa3 = OVL_RD(er);
+		OVL_WR(er, tempa2);
+		acc = _mm_xor_si128_emu(_mm_xor_si128_emu(tempa3, acc), *pbsf);
+		OVL_WR(ex, _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, tempa3), tempa3));
+		break; }
+	}
+	if (V23) {
+		const uint64_t pi = selector & 3;
+		const __m128i written = _mm_xor_si128_emu(OVL_RD(er), OVL_RD(ex));
+		const __m128i rcst = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
+		const __m128i clp = _mm_xor_si128_emu(OVL_CLMUL(_mm_xor_si128_emu(s->mix[2 * pi], written)), rcst);
+		const __m128i addq = _mm_xor_si128_emu(s->mix[2 * pi + 1], clp);
+		acc = _mm_xor_si128_emu(acc, _mm_xor_si128_emu(clp, OVL_CLMUL(addq)));
+	}
+	s->acc = acc; s->i = i + 1; s->n = n;
+}
+#undef OVL_RD
+#undef OVL_WR
+#undef OVL_CLMUL
+#undef OVL_MIX2
+
+/* the next step: the fullest list, four hashes taken off it (the oldest). 8 = no list holds four. */
+FORCE_INLINE unsigned ovl_pick(struct verus_ovl *S, uint8_t *g)
+{
+	uint32_t *const cnt = S->cnt;
+	uint32_t mx = cnt[0] << 3;
+#pragma clang loop unroll(full)
+	for (uint32_t k = 1; k < 8; k++) { const uint32_t v = (cnt[k] << 3) | k; mx = v > mx ? v : mx; }
+	const unsigned c = mx & 7; const uint32_t nn = mx >> 3;
+	if (__builtin_expect(nn < 4, 0)) return 8;
+	uint8_t *const b = S->bk[c];
+	memcpy(g, b, 4);
+	uint32_t t; memcpy(&t, b + (nn >= 8 ? nn - 4 : 4), 4); memcpy(b, &t, 4);
+	cnt[c] = nn - 4;
+	return c;
+}
+template<int C, bool V23, bool BF>
+FORCE_INLINE void ovl_group(struct verus_ovl *S, const uint32_t g4)
+{
+	uint32_t *const cnt = S->cnt; __m128i *const base = S->base;
+#pragma clang loop unroll(full)
+	for (int k = 0; k < 4; k++) {
+		const uint32_t id = (g4 >> (8 * k)) & 0xff;
+		struct verus_olane *const s = ovl_lane(S, id);
+		ovl_round<C, V23, BF>(base, s);
+		const uint64_t sel = (uint64_t)vgetq_lane_s64(s->acc, 0);
+		const uint64_t nb = (s->i == 32) ? 8 : ((sel >> 2) & 7);
+		const uint32_t nn = cnt[nb]; S->bk[nb][nn] = (uint8_t)id; cnt[nb] = nn + 1;
+	}
+}
+template<bool V23, bool BF>
+static __attribute__((noinline)) void ovl_run_t(struct verus_ovl *S, int (*cb)(void *), void *ctx)
+{
+	uint32_t g, ng; uint8_t t[4];
+	unsigned c = ovl_pick(S, t), nc; memcpy(&g, t, 4);
+	while (c < 8) {
+		nc = ovl_pick(S, t); memcpy(&ng, t, 4);
+		switch (c) {
+		case 0: ovl_group<0, V23, BF>(S, g); break;
+		case 1: ovl_group<1, V23, BF>(S, g); break;
+		case 2: ovl_group<2, V23, BF>(S, g); break;
+		case 3: ovl_group<3, V23, BF>(S, g); break;
+		case 4: ovl_group<4, V23, BF>(S, g); break;
+		case 5: ovl_group<5, V23, BF>(S, g); break;
+		case 6: ovl_group<6, V23, BF>(S, g); break;
+		default: ovl_group<7, V23, BF>(S, g); break;
+		}
+		if (S->cnt[8] && cb(ctx)) return;
+		c = nc; g = ng;
+	}
+}
+void verus_ovl_run(struct verus_ovl *S, int (*cb)(void *), void *ctx)
+{
+	if (S->v23) { if (S->bf) ovl_run_t<true, true>(S, cb, ctx); else ovl_run_t<true, false>(S, cb, ctx); }
+	else { if (S->bf) ovl_run_t<false, true>(S, cb, ctx); else ovl_run_t<false, false>(S, cb, ctx); }
+}
+#endif

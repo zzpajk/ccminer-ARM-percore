@@ -64,6 +64,10 @@ jobs:
           timeout 300 ./sorttest 300000 | tee -a difftest.txt
           timeout 300 ./sorttest 300000 0 | tee -a difftest.txt
           [ "$(grep -c 'sorttest.*PASS' difftest.txt)" = 2 ]
+          clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -I. -Iverus \
+            tests/verus_ovltest.cpp clx2.o hk.o hkp.o -o ovltest
+          for v in 0 1; do for b in 0 1; do timeout 300 ./ovltest 200000 $v $b | tee -a difftest.txt; done; done
+          [ "$(grep -c 'ovltest.*PASS' difftest.txt)" = 4 ]
           clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_FUSE -I. -Iverus \
             -c verus/verus_clhash_portable.cpp -o clfuse.o
           clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_FUSE -I. -Iverus \

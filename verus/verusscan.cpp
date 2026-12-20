@@ -29,6 +29,7 @@ extern "C"
 }
 #include "verus_x2.h"
 #include "verus_sort.h"
+#include "verus_ovl.h"
 
 enum
 {
@@ -716,6 +717,81 @@ static bool verus_sort_on(int thr_id)
 #else
 static inline bool verus_sort_on(int) { return false; }
 #endif
+#if defined(VERUS_PRISTINE) && defined(__aarch64__)
+/* VERUS_OVL=1/2 (experimental, 2026-12-20): 32 hashes in flight on one shared clean key, rounds grouped by case
+ * (verus/verus_ovl.h). 1 = reference branches in cases 0x0c / 0x14 / 0x18, 2 = those cases branch-free.
+ * Hashes still in flight when the scan ends are dropped (at most 32 nonces per call). */
+struct verus_ovl_scan {
+	struct verus_scan_ctx *c; struct verus_ovl S; uint32_t next; int found; uint32_t tick; uint32_t nonce[VERUS_OVL_LANES];
+};
+static int verus_ovl_cb(void *p)
+{
+	struct verus_ovl_scan *q = (struct verus_ovl_scan *)p;
+	struct verus_scan_ctx *c = q->c; struct work *work = c->work;
+	int stop = 0;
+	for (uint32_t k = 0; k < q->S.cnt[8]; k++) {
+		const int id = q->S.bk[8][k];
+		uint32_t vh[8]; memset(vh, 0, sizeof(vh));
+		verus_ovl_finish(&q->S, id, (unsigned char *)vh);
+		if (vh[7] <= c->Htarg && !q->found) {
+			((uint32_t *)(&c->nonceSpace[11]))[0] = q->nonce[id];
+			uint32_t full[8];
+			int ok = verus_full_check(full, c->blockhash_half, c->nonceSpace, c->data_key, work->target, vh[7], c->v23);
+			if (ok == 0 && !opt_submit_low) {
+				gpulog(LOG_INFO, c->thr_id, "share above the pool target, not sent (%lu so far)",
+					__sync_add_and_fetch(&verus_not_sent, 1));
+			} else {
+				memcpy(c->vhash, ok >= 0 ? full : vh, 8 * sizeof(uint32_t));
+				work->valid_nonces++;
+				memcpy(work->data, c->full_data, 140);
+				int nonce = work->valid_nonces - 1;
+				memcpy(work->extra, c->sol_data, 1347);
+				memcpy(work->extra + 1332, c->nonceSpace, 15);
+				bn_store_hash_target_ratio(c->vhash, work->target, work, nonce);
+				work->nonces[work->valid_nonces - 1] = ((uint32_t*)c->full_data)[NONCE_OFT];
+				q->found = 1; stop = 1;
+			}
+		}
+		uint8_t n15[15]; memcpy(n15, c->nonceSpace, 15);
+		q->nonce[id] = q->next++; ((uint32_t *)(&n15[11]))[0] = q->nonce[id];
+		verus_ovl_start(&q->S, id, c->blockhash_half, n15);
+	}
+	q->S.cnt[8] = 0;
+	*c->hashes_done = q->next;
+	if ((uint64_t)q->next + VERUS_OVL_LANES >= (uint64_t)c->max_nonce || work_restart[c->thr_id].restart) stop = 1;
+	if (opt_benchmark && (++q->tick & 0xFF) == 0) {
+		struct timeval tv_now; gettimeofday(&tv_now, NULL);
+		if ((int64_t)(tv_now.tv_sec - c->tv_start.tv_sec) * 1000000 + (tv_now.tv_usec - c->tv_start.tv_usec) >= 1000000) stop = 1;
+	}
+	return stop;
+}
+static int verus_ovl_env = -2;
+static __attribute__((noinline)) void verus_scan_ovl(struct verus_scan_ctx *c)
+{
+	static __thread unsigned char *mem = NULL;
+	if (!mem && posix_memalign((void **)&mem, 64, verus_ovl_bytes())) { mem = NULL; return; }
+	struct verus_ovl_scan q; memset(&q, 0, sizeof(q));
+	q.c = c; q.next = c->nonce_buf;
+	throughput = VERUS_OVL_LANES;
+	verus_ovl_init(&q.S, mem, c->pristine, c->v23, verus_ovl_env == 2);
+	for (int l = 0; l < VERUS_OVL_LANES; l++) {
+		uint8_t n15[15]; memcpy(n15, c->nonceSpace, 15);
+		q.nonce[l] = q.next++; ((uint32_t *)(&n15[11]))[0] = q.nonce[l];
+		verus_ovl_start(&q.S, l, c->blockhash_half, n15);
+	}
+	verus_ovl_run(&q.S, verus_ovl_cb, &q);
+}
+static bool verus_ovl_on(int thr_id, bool v23)
+{
+	if (verus_ovl_env == -2) { const char *e = getenv("VERUS_OVL"); verus_ovl_env = (e && (e[0] == '1' || e[0] == '2') && !e[1]) ? e[0] - '0' : 0; }
+	static __thread int logged = 0;
+	if (verus_ovl_env > 0 && !logged) { logged = 1; applog(LOG_INFO, "Verus thread %d: VERUS_OVL=%d (%s), %d hashes in flight on one shared key, rounds grouped by case, VerusHash %s",
+		thr_id, verus_ovl_env, verus_ovl_env == 2 ? "branch-free 0x0c/0x14/0x18" : "reference branches", VERUS_OVL_LANES, v23 ? "2.3" : "2.2"); }
+	return verus_ovl_env > 0;
+}
+#else
+static inline bool verus_ovl_on(int, bool) { return false; }
+#endif
 #endif
 
 extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce, unsigned long *hashes_done)
@@ -810,6 +886,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			NULL,
 #endif
 			v23 };
+		if (c.pristine && verus_ovl_on(thr_id, v23)) { verus_scan_ovl(&c); goto out; }
 		if (v23) {
 			/* VerusHash 2.3: the per-core defaults have a 2.3 form (SEL bit 20); any other VERUS_SEL value runs plain x2 */
 			switch (sel) {

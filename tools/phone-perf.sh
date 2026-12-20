@@ -14,6 +14,9 @@
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
 #            "x3N" (x33456) sets VERUS_X3=1 and VERUS_SEL=N: three nonces per step.
+#            "@NAME" (@verus-pgo23) runs ~/ccminer-test/ccminer-NAME (or ~/ccminer/ccminer-NAME) with its own per-core
+#            default: compares builds, e.g. @verus-control23,@verus-pgo23,@verus-pgo23,@verus-control23
+#   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
 # Output per run: hashrate, counters per second and PER HASH (cycles, instructions, branch misses, cache
 # misses), IPC, branch-miss rate; then where the cycles go: by symbol, and the hottest instructions of the
 # ccminer binary with their disassembly (sample addresses can be one instruction late: counter skid).
@@ -23,7 +26,9 @@ case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
 case "$MODE" in stat|record|both|full|ablate|tid) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate or tid"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
-case "$SELS" in *[!a-z0-9,]*|'') echo "sels must be a list like default,384,l1"; exit 2;; esac
+case "$SELS" in *[!a-z0-9,@-]*|'') echo "sels must be a list like default,384,l1,@verus-pgo23"; exit 2;; esac
+binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
+	for b in "$HOME/ccminer-test/ccminer-$1" "$HOME/ccminer/ccminer-$1"; do [ -x "$b" ] && { echo "$b"; return 0; }; done; return 1; }
 ts() { date '+%F %T'; }
 SU=""
 for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
@@ -45,7 +50,10 @@ fi
 if op=$(other_miner); then
 	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
 fi
-BIN=""; for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
+WANTBIN=""; for a in "$@"; do case "$a" in bin=*) WANTBIN=${a#bin=};; esac; done
+for s in $(echo "$SELS" | tr ',' ' '); do case "$s" in @*) binpath "${s#@}" >/dev/null || { echo "no binary ccminer-${s#@} in ~/ccminer-test or ~/ccminer"; exit 1; };; esac; done
+BIN=""; [ -n "$WANTBIN" ] && { BIN=$(binpath "$WANTBIN") || { echo "no binary ccminer-$WANTBIN in ~/ccminer-test or ~/ccminer"; exit 1; }; }
+[ -n "$BIN" ] || for b in "$HOME/ccminer-test/ccminer-verus" "$HOME/ccminer/ccminer-verus"; do [ -x "$b" ] && { BIN=$b; break; }; done   # ccminer-test: the test build on phones whose ~/ccminer is the owner's miner
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep-jt4 2>/dev/null | head -1)
 [ -n "$BIN" ] || BIN=$(ls -t "$HOME"/verus-runs/work-bench-*/bin/ccminer-x2percorep 2>/dev/null | head -1)
 [ -x "${BIN:-}" ] || { echo "no benchmark binary found (run termux-install or a bench job first)"; exit 1; }
@@ -112,7 +120,7 @@ fi
 
 # VERUS_* settings go to the environment in every mode (before 2026-11-30 only tid mode did, so stat / record
 # runs given VERUS_V23=1 measured 2.2)
-MA=(); for a in "$@"; do case "$a" in VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*) export "$a";; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
+MA=(); for a in "$@"; do case "$a" in VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
 if [ "$MODE" = tid ]; then
 	N=$(echo "$CPUS" | tr ',' '\n' | wc -l); M0=${CPUS%%,*}; export VERUS_PIN="$CPUS"   # thread i on the i-th listed CPU; the first is measured
 	case "$SELS" in default) PASSES=6;; *[!0-9]*) echo "tid mode: sels is the number of passes"; exit 2;; *) PASSES=$SELS;; esac
@@ -228,15 +236,15 @@ record_pass() {
 for cpu in $(echo "$CPUS" | tr ',' ' '); do
 	echo "$ALLOWED" | grep -qx "$cpu" || { echo "$(ts) cpu$cpu is not in the allowed set, skipped"; continue; }
 	for sel in $(echo "$SELS" | tr ',' ' '); do
-		LOG="$TMPD/miner-cpu$cpu-$sel.log"
+		LOG="$TMPD/miner-cpu$cpu-$sel.log"; RB="$BIN"; case "$sel" in @*) RB=$(binpath "${sel#@}");; esac
 		( unset VERUS_SEL VERUS_LANES VERUS_SEL1 VERUS_PRE1 VERUS_X3 VERUS_SELMAP VERUS_SORT
-		  case "$sel" in default) ;; sort) export VERUS_SORT=1;; sort2) export VERUS_SORT=2;; l1) export VERUS_LANES=1;; s[0-9]*) export VERUS_SEL1="${sel#s}";; x3*) export VERUS_X3=1 VERUS_SEL="${sel#x3}";; *) export VERUS_SEL="$sel";; esac
-		  exec "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" ) > "$LOG" 2>&1 < /dev/null &
+		  case "$sel" in default|@*) ;; sort) export VERUS_SORT=1;; sort2) export VERUS_SORT=2;; l1) export VERUS_LANES=1;; s[0-9]*) export VERUS_SEL1="${sel#s}";; x3*) export VERUS_X3=1 VERUS_SEL="${sel#x3}";; *) export VERUS_SEL="$sel";; esac
+		  exec "$RB" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" ) > "$LOG" 2>&1 < /dev/null &
 		MP=$!
 		sleep 10
 		kill -0 "$MP" 2>/dev/null || { echo "$(ts) miner did not start on cpu$cpu:"; tail -5 "$LOG"; MP=""; continue; }
 		echo
-		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel: $(grep -m1 -oE 'Verus thread.*' "$LOG"); clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
+		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
 		case "$MODE" in stat|both)
 			stat_pass "counters, pass 1" "$EV1"
 			[ -n "$EV2" ] && [ "$EV2" != cpu-cycles ] && stat_pass "counters, pass 2 (cache / TLB)" "$EV2";; esac

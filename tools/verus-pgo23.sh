@@ -111,18 +111,19 @@ grep -cE 'warning:.*profile' "$P/buildlog-pgo.txt" | sed 's/^/  total: /'
 # the normal ccminer-verus stays the standard build
 cp -f "$SRC/ccminer-verus-control23" "$SRC/ccminer-verus"
 
+# production instantiations only: -DVERUS_ALL_VARIANTS at -O3 runs the S8 out of memory (job 0111)
 echo "$(ts) [pgo 7/7] x2test 2.3 of the production paths compiled with the profile, 200000 iterations"
 JT=""; echo 'int main(void){return 0;}' > "$P/t.c"; clang -mllvm -aarch64-min-jump-table-entries=4 "$P/t.c" -o "$P/t" 2>/dev/null && JT="-mllvm -aarch64-min-jump-table-entries=4"
 CF="-O3 -ffast-math -march=armv8-a+crypto -mtune=cortex-a53 -fno-strict-aliasing $JT -I. -Iverus"
 ( cd "$SRC" &&
   clang $CF -c verus/haraka.c -o "$P/hk.o" && clang $CF -c verus/haraka_portable.c -o "$P/hkp.o" &&
-  clang++ $CF -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -fprofile-use="$P/s8.profdata" -c verus/verus_clhash_portable.cpp -o "$P/clx2.o" 2>"$P/clx2.err" ) || { tail -10 "$P/clx2.err"; die "test build"; }
+  clang++ $CF -std=gnu++11 -DVERUS_X2 -fprofile-use="$P/s8.profdata" -c verus/verus_clhash_portable.cpp -o "$P/clx2.o" 2>"$P/clx2.err" ) || { tail -10 "$P/clx2.err"; die "test build"; }
 echo "  profile warnings for the test object: $(grep -cE 'warning:.*profile' "$P/clx2.err")"
 grep -E 'warning:.*profile' "$P/clx2.err" | grep -E '34610304|1049728' | head -3
 ok=0
 for v in 2:33561984 1:263296; do
 	n=${v%%:*}; f=${v#*:}
-	( cd "$SRC" && clang++ $CF -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f \
+	( cd "$SRC" && clang++ $CF -std=gnu++11 -DVERUS_X2 -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f \
 		tests/verus_x2test.cpp "$P/clx2.o" "$P/hk.o" "$P/hkp.o" -o "$P/x2test_${n}_${f}" ) || die "x2test build $v"
 	r=$("$P/x2test_${n}_${f}" 200000 2>&1 | tail -1); echo "  $n-lane SEL $f: $r"
 	case "$r" in *PASS*) ok=$((ok + 1));; esac

@@ -453,7 +453,11 @@ static int verus_sel_for_cpu(int cpu)
  * (0116, ABBA x2): 2564.8 -> 2531.7 cycles per hash, 901.8 -> 913.8 kH/s (+1.3%, all four pairs). Eight workers,
  * 20 min, outdoor pair: s8-4e4f34 5351.8 -> 5388.3 kH/s (+0.7%, M2 threads 902 -> 914), s8-9b3502 5205.2 -> 5259.8
  * (+1.0%, M2 threads 871 -> 886). The A53 form (VERUS_SEL1=537134208) lost 1.2% (0117) and is not used.
- * VERUS_SEL=33561984 runs the previous M2 default. */
+ * Since 2026-12-20 also with the Haraka input tail written by two vector stores (SEL bit 30, PACKBUF, 1644174720).
+ * s8-e22501 CPU 4 (0123): 2515.9 -> 2501.9 cycles per hash (-0.56%, all four pairs), 920.2 -> 925.4 kH/s. Eight
+ * workers, 20 min: s8-4e4f34 5437.3 -> 5478.5 kH/s (+0.8%), s8-9b3502 5325.0 -> 5352.9 (+0.5%). The A53 form
+ * (VERUS_SEL1=1074005120) was flat over 16 passes (0124, 0125) and is not used.
+ * VERUS_SEL=570432896 / 33561984 run the previous M2 defaults. */
 static inline bool verus_m2_rcp18()
 {
 	static __thread int t = -1;
@@ -821,7 +825,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 7552: case 2467:   /* 7552's threaded form is two-lane only: 3 to 5 lanes use the 2467 form */
 				if (verus_x5()) { verus_v23_log(thr_id, 5, 2467); verus_scan_lanes<2467 | VERUS_V23, 5>(&c); }
 				else if (verus_x4()) { verus_v23_log(thr_id, 4, 2467); verus_scan_lanes<2467 | VERUS_V23, 4>(&c); }
-				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 570432896); verus_scan_lanes<570432896 | VERUS_V23>(&c); }
+				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 1644174720); verus_scan_lanes<1644174720 | VERUS_V23>(&c); }
 				else if (sel == 7552) { verus_v23_log(thr_id, 2, 7552); verus_scan_lanes<7552 | VERUS_V23>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 2467); verus_scan_lanes<2467 | VERUS_V23, 3>(&c); }
 				else { verus_v23_log(thr_id, 2, 2467); verus_scan_lanes<2467 | VERUS_V23>(&c); }

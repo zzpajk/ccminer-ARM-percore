@@ -116,6 +116,7 @@ screen() { [ -n "$SU" ] || { echo "?"; return; }
 	timeout 10 "$SU" -c "dumpsys power" </dev/null 2>/dev/null | grep -m1 -oE 'mWakefulness=[A-Za-z]+' | cut -d= -f2; }
 ORIG=$(cat "$F" 2>/dev/null)
 echo "$(ts) binary $BIN; extra options: ${*:-none}"
+echo "$(ts) binary sha256 $(sha256sum "$BIN" 2>/dev/null | cut -c1-64), mtime $(date -r "$BIN" "+%F %T" 2>/dev/null)"
 T_IDLE=$(tmax)
 echo "$(ts) idle: MHz $(freqs) | caps $(c=$(caps); echo "${c:-none}") | $(temps) | max ${T_IDLE:-?}C | cooling $(c=$(cooling); echo "${c:-none}")"
 echo "$(ts) cpus present $ALL; foreground=$ORIG top-app=$(cat /dev/cpuset/top-app/cpus 2>/dev/null) background=$(cat /dev/cpuset/background/cpus 2>/dev/null); su=${SU:-none}; screen=$(screen)"

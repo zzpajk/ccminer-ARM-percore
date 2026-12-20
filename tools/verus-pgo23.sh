@@ -13,15 +13,17 @@
 # Profiles kept in pgo23/: m2.profdata, a53.profdata, s8.profdata (equal merge, used), s8-a53w2.profdata
 # (A53 weighted 2x, not built). Then x2test of the two production paths with the profile applied.
 #
-# Usage: bash tools/verus-pgo23.sh [big-cpu] [little-cpu] [train-seconds]     (defaults 4 0 90)
+# Usage: bash tools/verus-pgo23.sh [big-cpu] [little-cpu] [train-seconds] [m2-sel]     (defaults 4 0 90, none)
+#   m2-sel: also train the big core a second time with VERUS_SEL=m2-sel (e.g. 570432896, RCNEON) and build
+#   ccminer-verus-pgo23sel from that profile + the same little-core one (run it with the same VERUS_SEL)
 set -u
 cd "$(dirname "$0")/.." || exit 1
-SRC=$(pwd); P="$SRC/pgo23"; BIG="${1:-4}"; LIT="${2:-0}"; TSEC="${3:-90}"
-for v in "$BIG" "$LIT" "$TSEC"; do case "$v" in ''|*[!0-9]*) echo "cpus and seconds must be numbers"; exit 2;; esac; done
+SRC=$(pwd); P="$SRC/pgo23"; BIG="${1:-4}"; LIT="${2:-0}"; TSEC="${3:-90}"; MSEL="${4:-}"
+for v in "$BIG" "$LIT" "$TSEC" "${MSEL:-0}"; do case "$v" in ''|*[!0-9]*) echo "cpus and seconds must be numbers"; exit 2;; esac; done
 WORK="${VERUS_WORK:-$HOME/ccminer-verus-build}"
 ts() { date '+%F %T'; }
 die() { echo "$(ts) PGO23 FAILED: $*"; exit 1; }
-rm -rf "$P"; mkdir -p "$P/m2" "$P/a53"
+rm -rf "$P"; mkdir -p "$P/m2" "$P/a53" "$P/m2s"
 have() { command -v "$1" >/dev/null 2>&1; }
 
 echo "$(ts) [pgo 1/7] toolchain"
@@ -74,8 +76,9 @@ for i in $(seq 36); do other_miner >/dev/null || break; sleep 5; done
 if op=$(other_miner); then die "another ccminer is running (pid $op); training needs the cores to itself"; fi
 
 echo "$(ts) [pgo 4/7] training, VERUS_V23=1, $TSEC s per core"
-train() { # dir cpu
+train() { # dir cpu [VERUS_SEL]
 	( unset VERUS_SEL VERUS_SEL1 VERUS_LANES VERUS_SELMAP VERUS_X3 VERUS_X4 VERUS_X5 VERUS_OVL VERUS_SORT VERUS_PRE1 VERUS_KOFF VERUS_PIN
+	  [ -n "${3:-}" ] && export VERUS_SEL="$3"
 	  export VERUS_V23=1 LLVM_PROFILE_FILE="$P/$1/%m-%p.profraw"
 	  exec "$SRC/ccminer-verus-train23" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << $2)))" \
 		--time-limit "$TSEC" --no-color ) > "$P/$1.log" 2>&1 < /dev/null
@@ -85,13 +88,18 @@ train() { # dir cpu
 }
 train m2 "$BIG"
 train a53 "$LIT"
+[ -n "$MSEL" ] && train m2s "$BIG" "$MSEL"
 
 echo "$(ts) [pgo 5/7] merge"
 llvm-profdata merge -o "$P/m2.profdata" "$P"/m2/*.profraw || die "merge m2"
 llvm-profdata merge -o "$P/a53.profdata" "$P"/a53/*.profraw || die "merge a53"
 llvm-profdata merge -o "$P/s8.profdata" "$P/m2.profdata" "$P/a53.profdata" || die "merge s8"
 llvm-profdata merge --weighted-input=1,"$P/m2.profdata" --weighted-input=2,"$P/a53.profdata" -o "$P/s8-a53w2.profdata" || echo "  (weighted merge failed; not needed now)"
-rm -rf "$P/m2" "$P/a53"
+if [ -n "$MSEL" ]; then
+	llvm-profdata merge -o "$P/m2s.profdata" "$P"/m2s/*.profraw || die "merge m2s"
+	llvm-profdata merge -o "$P/s8sel.profdata" "$P/m2s.profdata" "$P/a53.profdata" || die "merge s8sel"
+fi
+rm -rf "$P/m2" "$P/a53" "$P/m2s"
 llvm-profdata show --all-functions --counts "$P/s8.profdata" > "$P/profile.txt" 2>&1
 llvm-profdata show --topn=12 "$P/s8.profdata" 2>&1 | sed -n '/Top/,$p' | head -16
 # the inner clhash of the two production paths (the name says port2_2 also in 2.3): M2 <2, 34610304>, A53 <1, 1049728>
@@ -103,11 +111,16 @@ for pr in m2 a53; do
 done
 
 echo "$(ts) [pgo 6/7] profile-optimised build"
+pwarn() { echo "  profile warnings in the build (warnings kept on): $(grep -cE 'warning:.*profile' "$P/buildlog-$1.txt")"
+	grep -E 'warning:.*profile' "$P/buildlog-$1.txt" | sed -E 's/^.*warning: //' | sed -E 's/[^ ]+\.(c|cpp|h)[^ ]*//g' | sort | uniq -c | sort -rn | head -10; }
+if [ -n "$MSEL" ]; then   # first: build-verus.sh --pgo-use always writes ccminer-verus-pgo23
+	bv pgosel --pgo-use="$P/s8sel.profdata"
+	mv -f "$SRC/ccminer-verus-pgo23" "$SRC/ccminer-verus-pgo23sel" || die "no pgo23sel binary"
+	echo "  ccminer-verus-pgo23sel: big core trained with VERUS_SEL=$MSEL"; pwarn pgosel
+fi
 bv pgo --pgo-use="$P/s8.profdata"
 [ -x "$SRC/ccminer-verus-pgo23" ] || die "no ccminer-verus-pgo23"
-echo "  profile warnings in the build (warnings kept on):"
-grep -E 'warning:.*profile' "$P/buildlog-pgo.txt" | sed -E 's/^.*warning: //' | sed -E 's/[^ ]+\.(c|cpp|h)[^ ]*//g' | sort | uniq -c | sort -rn | head -10
-grep -cE 'warning:.*profile' "$P/buildlog-pgo.txt" | sed 's/^/  total: /'
+pwarn pgo
 # the normal ccminer-verus stays the standard build
 cp -f "$SRC/ccminer-verus-control23" "$SRC/ccminer-verus"
 
@@ -115,21 +128,23 @@ cp -f "$SRC/ccminer-verus-control23" "$SRC/ccminer-verus"
 echo "$(ts) [pgo 7/7] x2test 2.3 of the production paths compiled with the profile, 200000 iterations"
 JT=""; echo 'int main(void){return 0;}' > "$P/t.c"; clang -mllvm -aarch64-min-jump-table-entries=4 "$P/t.c" -o "$P/t" 2>/dev/null && JT="-mllvm -aarch64-min-jump-table-entries=4"
 CF="-O3 -ffast-math -march=armv8-a+crypto -mtune=cortex-a53 -fno-strict-aliasing $JT -I. -Iverus"
-( cd "$SRC" &&
-  clang $CF -c verus/haraka.c -o "$P/hk.o" && clang $CF -c verus/haraka_portable.c -o "$P/hkp.o" &&
-  clang++ $CF -std=gnu++11 -DVERUS_X2 -fprofile-use="$P/s8.profdata" -c verus/verus_clhash_portable.cpp -o "$P/clx2.o" 2>"$P/clx2.err" ) || { tail -10 "$P/clx2.err"; die "test build"; }
-echo "  profile warnings for the test object: $(grep -cE 'warning:.*profile' "$P/clx2.err")"
-grep -E 'warning:.*profile' "$P/clx2.err" | grep -E '34610304|1049728' | head -3
-ok=0
-for v in 2:33561984 1:263296; do
-	n=${v%%:*}; f=${v#*:}
-	( cd "$SRC" && clang++ $CF -std=gnu++11 -DVERUS_X2 -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f \
-		tests/verus_x2test.cpp "$P/clx2.o" "$P/hk.o" "$P/hkp.o" -o "$P/x2test_${n}_${f}" ) || die "x2test build $v"
-	r=$("$P/x2test_${n}_${f}" 200000 2>&1 | tail -1); echo "  $n-lane SEL $f: $r"
-	case "$r" in *PASS*) ok=$((ok + 1));; esac
+( cd "$SRC" && clang $CF -c verus/haraka.c -o "$P/hk.o" && clang $CF -c verus/haraka_portable.c -o "$P/hkp.o" ) || die "test build (haraka)"
+ok=0; want=0
+for prof in s8 ${MSEL:+s8sel}; do
+	( cd "$SRC" && clang++ $CF -std=gnu++11 -DVERUS_X2 -fprofile-use="$P/$prof.profdata" -c verus/verus_clhash_portable.cpp -o "$P/clx2.o" 2>"$P/clx2.err" ) || { tail -10 "$P/clx2.err"; die "test build ($prof)"; }
+	echo "  $prof.profdata: profile warnings for the test object: $(grep -cE 'warning:.*profile' "$P/clx2.err")"
+	vs="2:33561984 1:263296"; [ "$prof" = s8sel ] && vs="2:$MSEL"
+	for v in $vs; do
+		n=${v%%:*}; f=${v#*:}; want=$((want + 1))
+		( cd "$SRC" && clang++ $CF -std=gnu++11 -DVERUS_X2 -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f \
+			tests/verus_x2test.cpp "$P/clx2.o" "$P/hk.o" "$P/hkp.o" -o "$P/x2test_${n}_${f}" ) || die "x2test build $v"
+		r=$("$P/x2test_${n}_${f}" 200000 2>&1 | tail -1); echo "  $prof, $n-lane SEL $f: $r"
+		case "$r" in *PASS*) ok=$((ok + 1));; esac
+	done
 done
 rm -f "$P"/*.o "$P"/x2test_* "$P"/t "$P"/t.c "$P"/smoke-gen "$P"/smoke-use
-[ $ok = 2 ] || die "x2test with the profile"
-for b in control23 pgo23; do echo "  ccminer-verus-$b: $(ls -l "$SRC/ccminer-verus-$b" | awk '{print $5}') bytes, $("$SRC/ccminer-verus-$b" --version 2>&1 | grep -o 'Verus variant: .*' | head -1)"; done
+[ $ok = $want ] || die "x2test with the profile"
+for b in verus control23 pgo23 ${MSEL:+pgo23sel}; do [ "$b" = verus ] && { echo "  ccminer-verus: sha256 $(sha256sum "$SRC/ccminer-verus" | cut -c1-16) (= control23)"; continue; }
+	echo "  ccminer-verus-$b: sha256 $(sha256sum "$SRC/ccminer-verus-$b" | cut -c1-16), $(ls -l "$SRC/ccminer-verus-$b" | awk '{print $5}') bytes, $("$SRC/ccminer-verus-$b" --version 2>&1 | grep -o 'Verus variant: .*' | head -1)"; done
 rm -f "$SRC/ccminer-verus-train23"
-echo "$(ts) PGO23 done: $SRC/ccminer-verus-control23 and $SRC/ccminer-verus-pgo23 (bin=verus-control23 / bin=verus-pgo23); profiles in $P"
+echo "$(ts) PGO23 done: $SRC/ccminer-verus-control23, $SRC/ccminer-verus-pgo23${MSEL:+ and $SRC/ccminer-verus-pgo23sel}; profiles in $P"

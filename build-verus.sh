@@ -40,6 +40,9 @@ if have pkg && [ -d /data/data/com.termux ]; then
   # upgrade everything first: installing one package on an outdated Termux can pull in a git or curl
   # newer than the phone's openssl ("CANNOT LINK EXECUTABLE git: library libcrypto.so.4 not found")
   DEBIAN_FRONTEND=noninteractive pkg upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold >/dev/null 2>&1 || echo "  pkg: upgrade failed, installing anyway"
+  # the upgrade can replace OpenSSH under the running sshd, which then resets every new login
+  # ("kex_exchange_identification: Connection reset by peer") and the box loses the build: restart it
+  if pgrep -x sshd >/dev/null 2>&1; then (sleep 2; pkill -x sshd; sleep 1; sshd) </dev/null >/dev/null 2>&1 & fi
   for pk in git clang lld make autoconf automake libtool pkg-config libcurl libjansson openssl zlib binutils; do
     DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pk" >/dev/null 2>&1 || echo "  pkg: could not install $pk"
   done

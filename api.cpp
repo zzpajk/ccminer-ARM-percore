@@ -89,6 +89,18 @@ static const char *UNAVAILABLE = " - API will not be available";
 static const char *MUNAVAILABLE = " - API multicast listener will not be available";
 static char *buffer = NULL;
 static time_t startup = 0;
+
+// seconds on a clock that only moves forward: phones without a battery start with the wall clock far in
+// the past and set it from the network later, which made UPTIME (wall clock since start) read years
+static double mono_now()
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec t;
+	if (clock_gettime(CLOCK_MONOTONIC, &t) == 0) return (double) t.tv_sec + t.tv_nsec / 1e9;
+#endif
+	return (double) time(NULL);
+}
+static double startup_mono = 0;
 static int bye = 0;
 
 extern char *opt_api_bind;
@@ -184,7 +196,7 @@ static char *getsummary(char *params)
 {
 	char algo[64] = { 0 };
 	time_t ts = time(NULL);
-	double accps, uptime = difftime(ts, startup);
+	double accps, uptime = mono_now() - startup_mono;
 	uint32_t wait_time = 0, solved_count = 0;
 	uint32_t accepted_count = 0, rejected_count = 0;
 	for (int p = 0; p < num_pools; p++) {
@@ -1429,6 +1441,7 @@ void *api_thread(void *userdata)
 	struct thr_info *mythr = (struct thr_info*)userdata;
 
 	startup = time(NULL);
+	startup_mono = mono_now();
 	api();
 	tq_freeze(mythr->q);
 

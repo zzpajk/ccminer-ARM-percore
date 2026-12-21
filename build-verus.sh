@@ -14,7 +14,10 @@
 # Measured on Exynos phones (all cores, vs the unmodified miner): S8 +13%, S9 +20%, S10 +21%, S20 +17..19%,
 # S21 +12%, before the clang 17 gain. No dev fee, no donation code, no hardcoded pool or wallet.
 #
-# Usage:   bash build-verus.sh [-j JOBS] [--system-clang] [--all-variants]
+# Usage:   bash build-verus.sh [-j JOBS] [--system-clang] [--all-variants] [--pgo-gen | --pgo-use=FILE]
+#          --pgo-gen: LLVM IR-instrumented build (-fprofile-generate) -> ./ccminer-verus-train23
+#          --pgo-use=FILE: profile-optimised build from an llvm-profdata file -> ./ccminer-verus-pgo23
+#          (tools/verus-pgo23.sh runs the whole build / train / rebuild sequence)
 #          --all-variants also builds every measured test variant (VERUS_SEL etc.); needs ~2.5 GB of free RAM
 # Output:  ./ccminer-verus   (the source tree itself is left untouched; the build happens in a copy)
 # Run:     ./ccminer-verus -a verus -o stratum+tcp://YOUR_POOL:PORT -u YOUR_WALLET.WORKER -p x -t 8
@@ -27,8 +30,8 @@
 
 set -u
 cd "$(dirname "$0")" || exit 1
-SRC=$(pwd); WORK="${VERUS_WORK:-$HOME/ccminer-verus-build}"; JOBS=""; WANT=17; SYSCLANG=0; ALLV=""; ZIP=""; OUT=ccminer-verus; TUNE=""
-while [ $# -gt 0 ]; do case "$1" in -j) JOBS="$2"; shift 2;; --system-clang) SYSCLANG=1; shift;; --all-variants) ALLV=" -DVERUS_ALL_VARIANTS"; shift;; --zipmix) ZIP=" -DVERUS_ZIPMIX"; OUT=ccminer-verus-zipmix; shift;; --v23br) OUT=ccminer-verus-v23br; shift;; --v23mask) ZIP=" -DVERUS_V23MASK"; OUT=ccminer-verus-v23mask; shift;; --tune=*) TUNE="${1#--tune=}"; case "$TUNE" in ""|*[!a-z0-9-]*) echo "bad --tune value"; exit 2;; esac; OUT=ccminer-verus-tune-$TUNE; shift;; *) echo "unknown option: $1"; exit 2;; esac; done
+SRC=$(pwd); WORK="${VERUS_WORK:-$HOME/ccminer-verus-build}"; JOBS=""; WANT=17; SYSCLANG=0; ALLV=""; ZIP=""; OUT=ccminer-verus; TUNE=""; PGO=""
+while [ $# -gt 0 ]; do case "$1" in -j) JOBS="$2"; shift 2;; --system-clang) SYSCLANG=1; shift;; --all-variants) ALLV=" -DVERUS_ALL_VARIANTS"; shift;; --zipmix) ZIP=" -DVERUS_ZIPMIX"; OUT=ccminer-verus-zipmix; shift;; --v23br) OUT=ccminer-verus-v23br; shift;; --v23mask) ZIP=" -DVERUS_V23MASK"; OUT=ccminer-verus-v23mask; shift;; --tune=*) TUNE="${1#--tune=}"; case "$TUNE" in ""|*[!a-z0-9-]*) echo "bad --tune value"; exit 2;; esac; OUT=ccminer-verus-tune-$TUNE; shift;; --pgo-gen) PGO="-fprofile-generate"; OUT=ccminer-verus-train23; shift;; --pgo-use=*) f="${1#--pgo-use=}"; [ -s "$f" ] || { echo "no profile file: $f"; exit 2; }; case "$f" in /*) ;; *) f="$(pwd)/$f";; esac; case "$f" in *[\ \'\"]*) echo "profile path must not contain spaces or quotes"; exit 2;; esac; PGO="-fprofile-use=$f"; OUT=ccminer-verus-pgo23; shift;; *) echo "unknown option: $1"; exit 2;; esac; done
 have() { command -v "$1" >/dev/null 2>&1; }
 SUDO=""; [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
 
@@ -104,7 +107,8 @@ if [ "${CMAJ:-0}" -ge 18 ] 2>/dev/null; then
 fi
 [ -n "$RMF" ] && echo "  not supported here, building without: $(echo "$RMF" | tr '|' ' ')"
 
-echo "[4/5] Building (log: $WORK/build.log)..."
+echo "[4/5] Building (log: $WORK/build.log)...${PGO:+ with $PGO}"
+export VERUS_PGO_FLAGS="$PGO"   # read by configure.sh (compile and link flags)
 B="$WORK/build"; rm -rf "$B"; mkdir -p "$B"
 # copy the tree without stale build products shipped in the repository
 ( cd "$SRC" && tar --exclude=.git --exclude='*.o' --exclude='*.opt.yaml' --exclude=ccminer --exclude='ccminer-verus' -cf - . ) | ( cd "$B" && tar -xf - )

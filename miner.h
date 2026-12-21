@@ -559,6 +559,8 @@ struct stratum_job {
 	uint32_t shares_count;
 	double diff;
 	unsigned char solution[1344];
+	uint32_t target[8];   // exact mining.set_target target (little-endian words, [7] most significant)
+	bool has_target;
 };
 
 struct stratum_ctx {
@@ -573,6 +575,8 @@ struct stratum_ctx {
 
 	double next_diff;
 	double sharediff;
+	uint32_t next_target[8];   // exact target from the last mining.set_target, applied at the next notify
+	bool has_next_target;
 
 	char *session_id;
 	size_t xnonce1_size;
@@ -719,7 +723,7 @@ bool equi_stratum_notify(struct stratum_ctx *sctx, json_t *params);
 bool equi_stratum_set_target(struct stratum_ctx *sctx, json_t *params);
 bool equi_stratum_submit(struct pool_infos *pool, struct work *work);
 bool equi_stratum_show_message(struct stratum_ctx *sctx, json_t *id, json_t *params);
-void equi_work_set_target(struct work* work, double diff);
+void equi_work_set_target(struct work* work, double diff, const struct stratum_job *job, bool scaled);
 void equi_store_work_solution(struct work* work, uint32_t* hash, void* sol_data);
 int equi_verify_sol(void * const hdr, void * const sol);
 double equi_network_diff(struct work *work);

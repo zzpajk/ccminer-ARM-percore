@@ -75,14 +75,45 @@ double equi_network_diff(struct work *work)
 	return d;
 }
 
-void equi_work_set_target(struct work* work, double diff)
+static int cmp_target(const uint32_t *a, const uint32_t *b)
 {
-	// target is given as data by the equihash stratum
-	// memcpy(work->target, stratum.job.claim, 32); // claim field is only used for lbry
+	for (int i = 7; i >= 0; i--)
+		if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+	return 0;
+}
+
+/* VERUS_EXACT_TARGET=1: mine against the pool's exact mining.set_target target instead of the one rebuilt from the
+ * floating-point difficulty. Only when no --diff-factor/--diff-multiplier scales the difficulty. Unset or 0: the
+ * old rebuilt target, but each new pool target is still compared and the difference logged. */
+static int exact_target_mode(void)
+{
+	static int mode = -1;
+	if (mode < 0) { const char *e = getenv("VERUS_EXACT_TARGET"); mode = (e && e[0] == '1' && !e[1]) ? 1 : 0; }
+	return mode;
+}
+
+void equi_work_set_target(struct work* work, double diff, const struct stratum_job *job, bool scaled)
+{
 	diff_to_target_equi(work->target, diff);
-	//applog(LOG_BLUE, "diff %f to target :", diff);
-	//applog_hex(work->target, 32);
 	work->targetdiff = diff;
+	if (job && job->has_target && !scaled && exact_target_mode())
+		memcpy(work->target, job->target, 32);
+}
+
+/* log how the target rebuilt from the floating-point difficulty differs from the pool's exact target */
+static void log_target_compare(const uint32_t *pool, double diff)
+{
+	uint32_t rebuilt[8];
+	diff_to_target_equi(rebuilt, diff);
+	int c = cmp_target(rebuilt, pool);
+	/* share of the hashes under the pool target that the rebuilt target drops (<0) or adds (>0), from the top
+	 * 64 bits of each */
+	double t_pool = (double)pool[7] * 4294967296.0 + pool[6];
+	double t_used = (double)rebuilt[7] * 4294967296.0 + rebuilt[6];
+	double pct = t_pool > 0. ? (t_used - t_pool) * 100. / t_pool : 0.;
+	applog(c ? LOG_WARNING : LOG_INFO, "pool target %08x%08x%08x.. %s rebuilt %08x%08x%08x.. (%+.4f%% hashes)%s",
+		pool[7], pool[6], pool[5], c == 0 ? "equals" : c < 0 ? "is looser than" : "is stricter than",
+		rebuilt[7], rebuilt[6], rebuilt[5], pct, exact_target_mode() ? ", mining the pool target" : "");
 }
 
 bool equi_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
@@ -93,7 +124,8 @@ bool equi_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
 	if (!target_hex || strlen(target_hex) == 0)
 		return false;
 
-	hex2bin(target_bin, target_hex, 32);
+	memset(target_bin, 0, 32);
+	bool exact_ok = hex2bin(target_bin, target_hex, 32) && strlen(target_hex) == 64;
 	memset(target_be, 0xff, 32);
 	int filled = 0;
 	for (int i=0; i<32; i++) {
@@ -103,9 +135,27 @@ bool equi_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
 	}
 	memcpy(sctx->job.extra, target_be, 32);
 
+	/* the exact 256-bit target, in work->target order (byte 31 most significant). The truncated copy above
+	 * only feeds the floating-point difficulty, which is rebuilt into a target that can be stricter or looser
+	 * than the pool's (VERUS_EXACT_TARGET=1 mines against this one instead, see equi_work_set_target) */
+	alignas(4) uint8_t target_le[32];
+	for (int i = 0; i < 32; i++)
+		target_le[31-i] = target_bin[i];
+
 	pthread_mutex_lock(&stratum_work_lock);
 	sctx->next_diff = target_to_diff_equi((uint32_t*) &target_be);
+	memcpy(sctx->next_target, target_le, 32);
+	sctx->has_next_target = exact_ok;
+	double d = sctx->next_diff;
 	pthread_mutex_unlock(&stratum_work_lock);
+
+	static uint8_t last_logged[32];
+	static bool logged = false;
+	if (exact_ok && (!logged || memcmp(last_logged, target_le, 32))) {   // once per new pool target
+		log_target_compare((const uint32_t *)target_le, d);
+		memcpy(last_logged, target_le, 32);
+		logged = true;
+	}
 
 	//applog(LOG_BLUE, "low diff %f", sctx->next_diff);
 	//applog_hex(target_be, 32);
@@ -178,6 +228,9 @@ bool equi_stratum_notify(struct stratum_ctx *sctx, json_t *params)
 	sctx->job.clean = clean;
 
 	sctx->job.diff = sctx->next_diff;
+	sctx->job.has_target = sctx->has_next_target;
+	if (sctx->has_next_target)
+		memcpy(sctx->job.target, sctx->next_target, 32);
 	pthread_mutex_unlock(&stratum_work_lock);
 
 	ret = true;

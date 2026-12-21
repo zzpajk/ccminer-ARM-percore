@@ -1,0 +1,13 @@
+diff --git a/verus/verusscan.cpp b/verus/verusscan.cpp
+index 845d2ef..8ce54bd 100644
+--- a/verus/verusscan.cpp
++++ b/verus/verusscan.cpp
+@@ -247,7 +247,7 @@ static bool verus_v23(int thr_id, uint8_t version)
+  * hash; nothing is modified). Returns 1 if the full hash meets the target, 0 if it does not (do not submit),
+  * -1 if the portable top word differs from the fast one (should never happen: the caller then submits as
+  * before). full[] receives the 8 hash words (little endian, word 7 most significant). */
+-static int verus_full_check(uint32_t *full, const uint8_t *blockhash_half, const uint8_t *nonce15,
++static __attribute__((noinline, cold)) int verus_full_check(uint32_t *full, const uint8_t *blockhash_half, const uint8_t *nonce15,
+ 		const __m128i *key, const uint32_t *target, uint32_t fast_top, bool v23)
+ {
+ 	static __thread __m128i *kc = NULL;

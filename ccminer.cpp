@@ -106,10 +106,86 @@ bool opt_submit_low = false;            /* --submit-low: also send shares whose 
 int opt_summary_interval = 300;         /* --summary-interval: seconds between hashrate summaries, 0 = off */
 volatile unsigned long verus_not_sent = 0;   /* shares held back by the full-hash check */
 volatile unsigned long verus_mismatch = 0;   /* full-hash check disagreed with the fast hash */
-/* live per-thread progress for the summary: the miner thread writes only when a scan call starts (one cache
- * line per thread, so no sharing between hashing threads); the hash counter itself stays on its own stack */
-struct live_rate { volatile unsigned long *hd; volatile double t0; char pad[64 - sizeof(void *) - sizeof(double)]; };
-static struct live_rate live_rates[MAX_GPUS] __attribute__((aligned(64)));
+/* Per-worker accounting for the summary (--summary-interval). Each miner thread owns one cache line and
+ * writes it only when a scan call starts or ends (every end: share, range done, job restart, abort), under a
+ * sequence counter, so the summary thread reads a consistent snapshot. The running hash counter stays on the
+ * worker's stack (written by the scan loop as before); the summary adds it only while a scan is in progress.
+ * The summary then reports rates from differences between consecutive snapshots on the monotonic clock. */
+struct worker_acct {
+	uint32_t seq;            /* odd while the worker updates the fields below */
+	int in_scan;
+	unsigned long *hd;       /* the running scan's hashes_done */
+	uint64_t done;           /* hashes of finished scan calls */
+	uint64_t scans, restarts;/* finished scan calls, and those ended by a job restart */
+	uint64_t scan_ns;        /* monotonic time inside finished scan calls */
+	uint64_t scan_t0;        /* monotonic start of the running scan call */
+	clockid_t cpu_clock; int has_cpu_clock;
+} __attribute__((aligned(64)));
+static struct worker_acct worker_accts[MAX_GPUS];
+static inline uint64_t mono_ns(void)
+{
+	struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+static inline void acct_write_begin(struct worker_acct *a)
+{
+	__atomic_store_n(&a->seq, a->seq + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+}
+static inline void acct_write_end(struct worker_acct *a) { __atomic_store_n(&a->seq, a->seq + 1, __ATOMIC_RELEASE); }
+static void acct_scan_start(int thr_id, unsigned long *hd)
+{
+	struct worker_acct *a = &worker_accts[thr_id];
+	acct_write_begin(a);
+	__atomic_store_n(&a->hd, hd, __ATOMIC_RELAXED);
+	__atomic_store_n(&a->scan_t0, mono_ns(), __ATOMIC_RELAXED);
+	__atomic_store_n(&a->in_scan, 1, __ATOMIC_RELAXED);
+	acct_write_end(a);
+}
+static void acct_scan_end(int thr_id, unsigned long hashes, bool restarted)
+{
+	struct worker_acct *a = &worker_accts[thr_id];
+	const uint64_t now = mono_ns();
+	acct_write_begin(a);
+	__atomic_store_n(&a->done, a->done + hashes, __ATOMIC_RELAXED);
+	__atomic_store_n(&a->scans, a->scans + 1, __ATOMIC_RELAXED);
+	if (restarted) __atomic_store_n(&a->restarts, a->restarts + 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&a->scan_ns, a->scan_ns + (now - a->scan_t0), __ATOMIC_RELAXED);
+	__atomic_store_n(&a->in_scan, 0, __ATOMIC_RELAXED);
+	acct_write_end(a);
+}
+struct acct_snap { uint64_t t, done, scans, restarts, scan_ns, cpu_ns; bool has_cpu; };
+static void acct_read(int i, struct acct_snap *o)
+{
+	struct worker_acct *a = &worker_accts[i];
+	for (;;) {
+		const uint32_t s1 = __atomic_load_n(&a->seq, __ATOMIC_ACQUIRE);
+		if (s1 & 1) { sched_yield(); continue; }
+		const uint64_t now = mono_ns();
+		uint64_t done = __atomic_load_n(&a->done, __ATOMIC_RELAXED);
+		uint64_t scan_ns = __atomic_load_n(&a->scan_ns, __ATOMIC_RELAXED);
+		o->scans = __atomic_load_n(&a->scans, __ATOMIC_RELAXED);
+		o->restarts = __atomic_load_n(&a->restarts, __ATOMIC_RELAXED);
+		if (__atomic_load_n(&a->in_scan, __ATOMIC_RELAXED)) {
+			unsigned long *hd = __atomic_load_n(&a->hd, __ATOMIC_RELAXED);
+			const uint64_t t0 = __atomic_load_n(&a->scan_t0, __ATOMIC_RELAXED);
+			if (hd) done += __atomic_load_n(hd, __ATOMIC_RELAXED);
+			if (now > t0) scan_ns += now - t0;
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&a->seq, __ATOMIC_RELAXED) != s1) continue;
+		o->t = now; o->done = done; o->scan_ns = scan_ns;
+		o->has_cpu = false; o->cpu_ns = 0;
+		if (__atomic_load_n(&a->has_cpu_clock, __ATOMIC_ACQUIRE)) {
+			struct timespec ts;
+			if (clock_gettime(a->cpu_clock, &ts) == 0) {
+				o->cpu_ns = (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+				o->has_cpu = true;
+			}
+		}
+		return;
+	}
+}
 bool submit_old = false;
 bool use_syslog = false;
 bool use_colors = true;
@@ -1750,7 +1826,7 @@ static bool stratum_gen_work(struct stratum_ctx *sctx, struct work *work)
 			work_set_target(work, sctx->job.diff / (128.0 * opt_difficulty));
 			break;
 		case ALGO_EQUIHASH:
-			equi_work_set_target(work, sctx->job.diff / opt_difficulty);
+			equi_work_set_target(work, sctx->job.diff / opt_difficulty, &sctx->job, opt_difficulty != 1.);
 			break;
 		default:
 			work_set_target(work, sctx->job.diff / opt_difficulty);
@@ -1831,33 +1907,47 @@ static bool wanna_mine(int thr_id)
 }
 
 /* Periodic hashrate summary (--summary-interval). Verus scan calls only return on a share or a new job, so the
- * per-thread hashrate lines can be minutes apart; this reads each thread's running hash counter instead
- * (one read per thread every N seconds: no measurable cost). */
+ * per-thread hashrate lines can be minutes apart. The summary takes a snapshot of each worker's cumulative
+ * counters (see worker_acct) and reports, per thread, (hashes now - hashes at the last summary) / (monotonic time
+ * between them): every hash is counted once, including those of scans cut short by a new job. The
+ * "Accounting:" line adds each worker's CPU time, time inside scan calls, scan calls and job restarts in the
+ * same interval, plus the old estimate (thr_hashrates: the last completed scan's rate) for comparison. */
 static void *summary_thread(void *userdata)
 {
 	(void) userdata;
+	static struct acct_snap prev[MAX_GPUS];
+	const int nt = opt_n_threads < MAX_GPUS ? opt_n_threads : MAX_GPUS;
+	for (int i = 0; i < nt; i++) {
+		acct_read(i, &prev[i]);
+		if (!prev[i].has_cpu) { prev[i].cpu_ns = 0; prev[i].has_cpu = true; }   /* worker not started yet: its CPU time starts at 0 */
+	}
 	while (!abort_flag) {
 		for (int s = 0; s < opt_summary_interval && !abort_flag; s++)
 			sleep(1);
 		if (abort_flag)
 			break;
-		struct timeval tv;
-		gettimeofday(&tv, NULL);
-		const double now = tv.tv_sec + tv.tv_usec * 1e-6;
-		char per[1024] = "";
-		size_t n = 0;
-		double total = 0.;
-		for (int i = 0; i < opt_n_threads && i < MAX_GPUS; i++) {
-			double r = thr_hashrates[i];
-			volatile unsigned long *hd = live_rates[i].hd;
-			const double dt = now - live_rates[i].t0;
-			if (hd && dt >= 2.0) {
-				const double live = (double) *hd / dt;
-				if (live > 0.) r = live;
-			}
+		char per[1024] = "", acc[2048] = "";
+		size_t n = 0, m = 0;
+		double total = 0., legacy = 0., dt_max = 0.;
+		for (int i = 0; i < nt; i++) {
+			struct acct_snap cur;
+			acct_read(i, &cur);
+			const double dt = (cur.t - prev[i].t) * 1e-9;
+			const double r = dt > 0. ? (double) (cur.done - prev[i].done) / dt : 0.;
+			if (dt > dt_max) dt_max = dt;
 			total += r;
+			legacy += thr_hashrates[i];
 			if (n < sizeof(per) - 32)
 				n += snprintf(per + n, sizeof(per) - n, "%sT%d %.0f", i ? " " : "", i, r / 1000.);
+			if (m < sizeof(acc) - 96) {
+				char cpu[16] = "n/a";
+				if (cur.has_cpu && prev[i].has_cpu && dt > 0.)
+					snprintf(cpu, sizeof(cpu), "%.1f%%", 100. * (double) (cur.cpu_ns - prev[i].cpu_ns) * 1e-9 / dt);
+				m += snprintf(acc + m, sizeof(acc) - m, "%sT%d cpu %s scan %.1f%% calls %llu restarts %llu",
+					i ? " | " : "", i, cpu, dt > 0. ? 100. * (double) (cur.scan_ns - prev[i].scan_ns) * 1e-9 / dt : 0.,
+					(unsigned long long) (cur.scans - prev[i].scans), (unsigned long long) (cur.restarts - prev[i].restarts));
+			}
+			prev[i] = cur;
 		}
 		char tot[32];
 		format_hashrate(total, tot);
@@ -1868,6 +1958,7 @@ static void *summary_thread(void *userdata)
 			applog(LOG_NOTICE, "Summary: %s | kH/s %s | accepted %u/%u, not sent %lu%s", tot, per,
 				p->accepted_count, p->accepted_count + p->rejected_count, verus_not_sent,
 				verus_mismatch ? " | HASH CHECK MISMATCHES" : "");
+		applog(LOG_NOTICE, "Accounting: %.1f s, last-scan estimate %.0f kH/s | %s", dt_max, legacy / 1000., acc);
 	}
 	return NULL;
 }
@@ -1946,6 +2037,12 @@ static void *miner_thread(void *userdata)
 
 
 
+	{
+		struct worker_acct *a = &worker_accts[thr_id];
+		if (pthread_getcpuclockid(pthread_self(), &a->cpu_clock) == 0)
+			__atomic_store_n(&a->has_cpu_clock, 1, __ATOMIC_RELEASE);
+	}
+
 	while (!abort_flag) {
 		struct timeval tv_start, tv_end, diff;
 		unsigned long hashes_done;
@@ -1985,6 +2082,13 @@ static void *miner_thread(void *userdata)
 			if (opt_algo == ALGO_DECRED || opt_algo == ALGO_WILDKECCAK /* getjob */)
 				work_done = true; // force "regen" hash
 			while (!work_done && time(NULL) >= (g_work_time + opt_scantime)) {
+				/* Verus: regenerate at once. Waiting here idled every thread for up to
+				 * ~0.6 s per scantime (~5% at the default -s 10), time the hashrate
+				 * display never saw because it only times scanhash. */
+				if (opt_algo == ALGO_EQUIHASH) {
+					extrajob = true;
+					break;
+				}
 				usleep(100*1000);
 				if (sleeptime > 4) {
 					extrajob = true;
@@ -2390,8 +2494,7 @@ static void *miner_thread(void *userdata)
 
 		hashes_done = 0;
 		gettimeofday(&tv_start, NULL);
-		live_rates[thr_id].t0 = tv_start.tv_sec + tv_start.tv_usec * 1e-6;
-		live_rates[thr_id].hd = &hashes_done;
+		acct_scan_start(thr_id, &hashes_done);
 
 		// check (and reset) previous errors
 	//	cudaError_t err = cudaGetLastError();
@@ -2411,8 +2514,12 @@ static void *miner_thread(void *userdata)
 
 		default:
 			/* should never happen */
+			acct_scan_end(thr_id, 0, false);
 			goto out;
 		}
+
+		/* every scan end counts, also one cut short by a new job (the restart check below skips the rate code) */
+		acct_scan_end(thr_id, hashes_done, work_restart[thr_id].restart != 0);
 
 		
 

@@ -1332,6 +1332,8 @@ start:
 		free(sctx->session_id);
 	sctx->session_id = sid ? strdup(sid) : NULL;
 	sctx->next_diff = 1.0;
+	sctx->has_next_target = false;
+	sctx->job.has_target = false;
 	pthread_mutex_unlock(&stratum_work_lock);
 
 out:
@@ -1615,6 +1617,7 @@ static bool stratum_set_difficulty(struct stratum_ctx *sctx, json_t *params)
 
 	pthread_mutex_lock(&stratum_work_lock);
 	sctx->next_diff = diff;
+	sctx->has_next_target = false;   // a plain difficulty replaces any earlier exact target
 	pthread_mutex_unlock(&stratum_work_lock);
 
 	return true;

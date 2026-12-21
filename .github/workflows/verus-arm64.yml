@@ -135,8 +135,12 @@ jobs:
             tests/verus_fullchecktest.cpp clplain.o hk.o hkp.o -o fullchecktest23
           ./fullchecktest23 200000 | tee -a difftest.txt
           grep -q 'fullchecktest 2.3.*PASS' difftest.txt
+          # mining.set_target: VERUS_EXACT_TARGET=1 mines the pool's exact 256-bit target (vs the one rebuilt from diff)
+          clang++ -O2 -std=gnu++11 -I. -DHAVE_CONFIG_H tests/verus_targettest.cpp equi/equi-stratum.cpp -ljansson -lpthread -o targettest
+          ./targettest 4096 | tee -a difftest.txt
+          grep -q 'targettest exact: PASS' difftest.txt
           # the lane code in 2.3 (SEL bit 20) against the single-nonce 2.3 loop: every value with a 2.3 form
-          for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:396416 1:128; do
+          for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:570432896 2:1644174720 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:537134208 1:1074005120 1:396416 1:128; do
             n=${v%%:*}; f=${v#*:}
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f -I. -Iverus \
               tests/verus_x2test.cpp clx2.o hk.o hkp.o -o x2test23_${n}_${f}
@@ -144,7 +148,7 @@ jobs:
           done
           for v in baseline pristine x2percore x2percorep; do echo "banner $v: $(./out/ccminer-$v --version 2>&1 | grep -o 'Verus variant: .*' | head -1)" | tee -a difftest.txt; done
           ! grep -q FAIL difftest.txt
-          [ "$(grep -c 'x2test.*PASS' difftest.txt)" = 134 ]
+          [ "$(grep -c 'x2test.*PASS' difftest.txt)" = 138 ]
           # 2.3 step forms against the reference step, both key stores forced onto one slot in half the steps
           for b in "" "-DVERUS_V23MASK"; do
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 $b -I. -Iverus tests/verus_v23steptest.cpp hk.o hkp.o -o v23steptest
@@ -173,6 +177,14 @@ jobs:
           grep -q 'VerusHash 2.3' v23.log
           hs=$(grep -E '^[0-9]+$' v23.log | tail -1)
           echo "build-verus.sh VERUS_V23=1 ok, 1T ${hs:-NONE} H/s" | tee -a difftest.txt
+      - name: Worker accounting (--summary-interval)
+        run: |
+          # each summary must report every thread's interval rate (no zeros) and an Accounting line with CPU time
+          ./ccminer-verus -a verus --benchmark -t 2 --summary-interval=4 --time-limit 15 --no-color > acct.log 2>&1 || true
+          grep -E 'Summary:|Accounting:' acct.log
+          [ "$(grep -c 'Accounting: .*T1 cpu [0-9.]*% scan [0-9.]*% calls [0-9]* restarts' acct.log)" -ge 2 ]
+          if grep -E 'Summary: .*\| kH/s .*T[0-9] 0( |$)' acct.log; then echo 'a thread reported 0'; exit 1; fi
+          echo "accounting ok: $(grep -oE 'Summary: [0-9.]+ [kM]?H/s' acct.log | tail -1)" | tee -a difftest.txt
       - name: API JSON output (summary.json / threads.json over HTTP and the plain socket)
         run: |
           ./ccminer-verus -a verus --benchmark -t 2 -b 127.0.0.1:4068 --no-color > api-miner.log 2>&1 &
@@ -268,16 +280,21 @@ jobs:
               ./configure.sh >/dev/null && make -j"$(nproc)" CPPFLAGS="$FL" >/dev/null 2>make.err || { tail -30 make.err; exit 1; } )
           }
           build b-norm ""
-          build b-inst "-fprofile-instr-generate"
+          # LLVM IR instrumentation (-fprofile-generate; the frontend -fprofile-instr-generate was used up to 2026-12-20),
+          # trained in VerusHash 2.3. The phones train on their own cores with tools/verus-pgo23.sh.
+          build b-inst "-fprofile-generate"
           # training: plain loop, two-nonce sel2 (this core's default), two-nonce x2 (Mongoose M1/M2 path)
           cd b-inst
+          export VERUS_V23=1
           LLVM_PROFILE_FILE=$PWD/p1.profraw VERUS_LANES=1 ./ccminer -a verus --benchmark -t 1 --time-limit 15 --no-color >/dev/null 2>&1
           LLVM_PROFILE_FILE=$PWD/p2.profraw ./ccminer -a verus --benchmark -t 1 --time-limit 15 --no-color >/dev/null 2>&1
           LLVM_PROFILE_FILE=$PWD/p3.profraw VERUS_SEL=0 ./ccminer -a verus --benchmark -t 1 --time-limit 10 --no-color >/dev/null 2>&1
           ls -la *.profraw
           llvm-profdata merge -o ../verus.profdata p1.profraw p2.profraw p3.profraw
           cd ..
-          build b-pgo "-fprofile-use=$PWD/verus.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+          unset VERUS_V23
+          build b-pgo "-fprofile-use=$PWD/verus.profdata"
+          grep -c 'warning:.*profile' b-pgo/make.err | sed 's/^/profile warnings: /' || true
           for d in b-norm b-pgo; do
             objdump -d --no-show-raw-insn $d/ccminer > $d.dis
             echo "== $d" >> aes.txt
@@ -290,7 +307,7 @@ jobs:
             order="b-norm b-pgo"; [ $((r % 2)) = 0 ] && order="b-pgo b-norm"
             for d in $order; do
               for p in plain twononce; do
-                e=""; [ $p = plain ] && e="VERUS_LANES=1"
+                e="VERUS_V23=1"; [ $p = plain ] && e="$e VERUS_LANES=1"
                 hs=$(env $e ./$d/ccminer -a verus --benchmark -t 1 --time-limit 20 --no-color 2>&1 | grep -E '^[0-9]+$' | tail -1)
                 echo "round $r $d $p ${hs:-NONE}" | tee -a pgo.txt
               done

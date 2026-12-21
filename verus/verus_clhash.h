@@ -36,6 +36,10 @@ uint64_t verusclhash_port2_3_nojournal_pre(void * random, const unsigned char bu
  * Instantiated for the per-core defaults only (their clhash values 0 128 163 227 2211 7296 two lanes, 163 2211
  * three lanes, 128 1152 134272 one lane). Not with goto dispatch (8192) or VERUS_FUSE. */
 #define VERUS_V23 1048576
+/* SEL bit 30 (1073741824), testing aid "PACKBUF" (user, 2026-12-20): the last 32 bytes of the 64-byte Haraka input
+ * (nonce | source | source[0]) are written with two 16-byte vector stores, before and after the clhash, instead of
+ * 8 / 1-byte pieces that the following Haraka vector load has to gather. Not a clhash bit (Verus2hash_xN only). */
+#define VERUS_PACKBUF 1073741824
 /* variant "pristine": undo one hash's key mutations by copying the touched positions back from an
  * unmodified copy of the key. Order does not matter (every touched position gets its original value). */
 static inline void verus_fixkey_pristine(const uint16_t * __restrict fixrand, const uint16_t * __restrict fixrandex,

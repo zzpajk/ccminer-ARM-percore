@@ -47,12 +47,20 @@ static inline void verus_fixkey_lane(const struct verus_lane *l)
 template<int N, int SEL = VERUS_SEL_DEFAULT>
 static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *L, const unsigned char *const *nonce)
 {
-	constexpr int CS = SEL & ~(256 | 262144);   /* bits that matter to the clhash rounds */
+	constexpr int CS = SEL & ~(256 | 262144 | VERUS_PACKBUF);   /* bits that matter to the clhash rounds */
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	for (int l = 0; l < N; l++) {
 		unsigned char *b = L[l].buf;
+		if (SEL & VERUS_PACKBUF) {
+			/* bytes 32..63 = nonce[0..14] | S[0..15] | S[0], S = b[0..15]: lo = nonce | S[0], hi = S rotated by one */
+			const uint8x16_t S = vld1q_u8(b);
+			uint8x16_t nv = vdupq_n_u8(0); memcpy(&nv, nonce[l], 15);
+			vst1q_u8(b + 32, vcopyq_laneq_u8(nv, 15, S, 0));
+			vst1q_u8(b + 48, vextq_u8(S, S, 1));
+		} else {
 		memcpy(b + 47, b, 16);  memcpy(b + 63, b, 1);
 		memcpy(b + 32, nonce[l], 15);
+		}
 		rs[l] = L[l].key; bf[l] = b; fr[l] = L[l].fixrand; fre[l] = L[l].fixrandex; gp[l] = L[l].gp; gpx[l] = L[l].gpx;
 	}
 #ifdef VERUS_FUSE
@@ -64,7 +72,14 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
 	for (int l = 0; l < N; l++) {
 		unsigned char *b = L[l].buf;
+		if (SEL & VERUS_PACKBUF) {
+			/* the same layout with S = im | im: byte 47 = im[0], bytes 48..63 = (im | im) rotated by one */
+			const uint8x16_t S = vreinterpretq_u8_u64(vdupq_n_u64(im[l]));
+			vst1q_u8(b + 32, vcopyq_laneq_u8(vld1q_u8(b + 32), 15, S, 0));
+			vst1q_u8(b + 48, vextq_u8(S, S, 1));
+		} else {
 		memcpy(b + 47, &im[l], 8); memcpy(b + 55, &im[l], 8); memcpy(b + 63, &im[l], 1);
+		}
 	}
 #ifndef VERUS_ABL_NOHARAKA
 	if (N == 2 && (SEL & 256))

@@ -17,6 +17,7 @@
 #   --no-build     only install packages and update the source
 #   -b BRANCH      build another branch (default: main; "variants" = the test branch)
 #   --side=NAME:COMMIT[+PATCH]  (testing) also build that commit, optionally patched from tools/patches/, as ccminer-NAME
+#                              (COMMIT+prebuilt: copy that commit's prebuilt/ccminer-NAME instead of building)
 # Nothing is started, no pool or wallet is configured.
 set -u
 REPO=https://github.com/zzpajk/ccminer-ARM-percore.git

@@ -35,7 +35,10 @@ while [ $# -gt 0 ]; do case "$1" in -j) JOBS="$2"; shift 2;; --system-clang) SYS
 have() { command -v "$1" >/dev/null 2>&1; }
 SUDO=""; [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
 
-if have pkg && [ -d /data/data/com.termux ]; then
+if [ -n "${VERUS_CROSS:-}" ]; then   # set by tools/verus-xbuild.sh: clang on PATH already targets that host
+  echo "[1/5] Cross build for $VERUS_CROSS: no packages installed"
+  SYSCLANG=1
+elif have pkg && [ -d /data/data/com.termux ]; then
   echo "[1/5] Installing build dependencies (Termux)..."
   for pk in git clang lld make autoconf automake libtool pkg-config libcurl libjansson openssl zlib binutils; do
     DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pk" >/dev/null 2>&1 || echo "  pkg: could not install $pk"
@@ -117,6 +120,7 @@ B="$WORK/build"; rm -rf "$B"; mkdir -p "$B"
   { if [ -n "$RMF" ]; then echo "$RMF" | tr '|' '\n' | while IFS= read -r f; do sed -i "s# $f##g" configure.sh; done; fi; true; } && \
   { if [ -n "$JT" ]; then sed -i "s#^extracflags=\"#extracflags=\"-mllvm $JT #" configure.sh; sed -i "s#LDFLAGS=\"-v -flto#LDFLAGS=\"-v -flto -Wl,-mllvm,$JT#" configure.sh; fi; true; } && \
   { if [ -n "$TUNE" ]; then sed -i "s#-mtune=cortex-a53#-mtune=$TUNE#g" configure.sh; fi; true; } && \
+  { if [ -n "${VERUS_CROSS:-}" ]; then sed -i "s#^./configure #./configure --host=$VERUS_CROSS #" configure.sh; fi; true; } && \
   sh ./configure.sh && make -j"$JOBS" CPPFLAGS="-DVERUS_X2 -DVERUS_AUTO -DVERUS_PERCORE -DVERUS_PRISTINE$ALLV$ZIP" ) >"$WORK/build.log" 2>&1
 if [ ! -x "$B/ccminer" ] || ! grep -qE '(baseline|zipmix|v23mask)\+x2percore\+pristine' "$B/ccminer"; then
   echo "BUILD FAILED. Last lines of $WORK/build.log:"; tail -25 "$WORK/build.log"; exit 1

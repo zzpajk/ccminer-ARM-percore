@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# verus-sidebuild.sh OUTDIR NAME@COMMIT[+PATCH[+PATCH...]]... - build other commits of this fork next to the test
+# verus-sidebuild.sh OUTDIR NAME:COMMIT[+PATCH[+PATCH...]]... - build other commits of this fork next to the test
 # binary, for build-vs-build phone comparisons (phone-perf.sh bin:NAME). termux-install.sh --side=... runs it.
+#   (":" separates NAME and COMMIT because the phone runner accepts only A-Za-z0-9 space . _ , : = + / - in job arguments)
 #   NAME    output OUTDIR/ccminer-NAME (letters, digits, -)
 #   COMMIT  full 40-character commit id (fetched by id, so it may be on any branch or pull request)
 #   PATCH   file name in this checkout's tools/patches/, applied to that commit's source before the build
@@ -9,11 +10,11 @@
 # same compiler, and its own build directory. After each build tools/verus-syminfo.sh prints how LTO laid out the
 # hot functions. Testing aid (A53_NOINLINE experiment, 2026-12-21).
 set -u
-HERE="$(cd "$(dirname "$0")/.." && pwd)"; OUT="${1:?usage: verus-sidebuild.sh OUTDIR NAME@COMMIT[+PATCH]...}"; shift
+HERE="$(cd "$(dirname "$0")/.." && pwd)"; OUT="${1:?usage: verus-sidebuild.sh OUTDIR NAME:COMMIT[+PATCH]...}"; shift
 REPO=https://github.com/zzpajk/ccminer-ARM-percore.git
 S="$HOME/ccminer-side"; rc=0
 for spec in "$@"; do
-	name=${spec%%@*}; rest=${spec#*@}; commit=${rest%%+*}; patches=""; [ "$rest" != "$commit" ] && patches=${rest#*+}
+	name=${spec%%:*}; rest=${spec#*:}; commit=${rest%%+*}; patches=""; [ "$rest" != "$commit" ] && patches=${rest#*+}
 	case "$name" in ''|*[!a-z0-9-]*) echo "side $spec: bad name"; rc=1; continue;; esac
 	case "$commit" in *[!0-9a-f]*) echo "side $spec: commit must be a full hex id"; rc=1; continue;; esac
 	[ ${#commit} -eq 40 ] || { echo "side $spec: commit must be the full 40-character id"; rc=1; continue; }

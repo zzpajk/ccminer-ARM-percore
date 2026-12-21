@@ -16,7 +16,7 @@
 #   --no-upgrade   skip "pkg upgrade" (faster when the packages were updated recently)
 #   --no-build     only install packages and update the source
 #   -b BRANCH      build another branch (default: main; "variants" = the test branch)
-#   --side=NAME@COMMIT[+PATCH]  (testing) also build that commit, optionally patched from tools/patches/, as ccminer-NAME
+#   --side=NAME:COMMIT[+PATCH]  (testing) also build that commit, optionally patched from tools/patches/, as ccminer-NAME
 # Nothing is started, no pool or wallet is configured.
 set -u
 REPO=https://github.com/zzpajk/ccminer-ARM-percore.git
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do case "$1" in
 	--tune=*) ZIPB="${ZIPB:-} $1"; shift;;        # also build ccminer-verus-tune-CPU (whole miner with -mtune=CPU instead of cortex-a53)
 	--pgo23) PGO23=1; shift;;
 	--pgo23-sel=*) PGO23=1; PGOSEL="${1#--pgo23-sel=}"; case "$PGOSEL" in ''|*[!0-9]*) echo "bad --pgo23-sel"; exit 2;; esac; shift;;   # also ccminer-verus-pgo23sel, big core trained with VERUS_SEL=N                     # then tools/verus-pgo23.sh: ccminer-verus-control23 + ccminer-verus-pgo23 (IR PGO, trained here)
-	--side=*) SIDES="${SIDES:-} ${1#--side=}"; shift;;   # also build NAME@COMMIT[+PATCH...] as ccminer-NAME (tools/verus-sidebuild.sh)
+	--side=*) SIDES="${SIDES:-} ${1#--side=}"; shift;;   # also build NAME:COMMIT[+PATCH...] as ccminer-NAME (tools/verus-sidebuild.sh)
 	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;

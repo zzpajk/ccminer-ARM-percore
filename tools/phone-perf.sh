@@ -168,7 +168,7 @@ fi
 
 TMPD="$HOME/verus-runs/perf"; mkdir -p "$TMPD"
 DATA=/data/local/tmp/verus-perf-$$.data
-DIS="$TMPD/disasm.txt"; DISOK=0
+DIS="$TMPD/disasm.txt"; DISOK=0; DISBIN=""
 MP=""
 cleanup() { [ -n "$MP" ] && kill "$MP" 2>/dev/null; asroot 15 "rm -f $DATA" 2>/dev/null; rm -f "$DIS"; }
 trap cleanup EXIT
@@ -203,9 +203,9 @@ record_pass() {
 	asroot 120 "$SP report -i $DATA --sort dso,symbol" 2>&1 | grep -E '%' | sed -n 1,12p | cut -c1-170
 	local hot; hot=$(asroot 120 "$SP report -i $DATA --sort dso,vaddr_in_file" 2>&1 | grep -E '%' | grep ccminer | sed -n "1,$([ "$MODE" = full ] && echo 20000 || echo 80)p")
 	if [ -z "$hot" ]; then echo "(this simpleperf has no per-address report)"; return; fi
-	if [ $DISOK = 0 ]; then
-		local od; od=$(command -v llvm-objdump || command -v objdump)
-		[ -n "$od" ] && "$od" -d --no-show-raw-insn "$BIN" > "$DIS" 2>/dev/null && [ -s "$DIS" ] && DISOK=1
+	if [ $DISOK = 0 ] || [ "$DISBIN" != "${RB:-$BIN}" ]; then   # disassemble the binary this run used (bin:NAME runs have their own)
+		local od; od=$(command -v llvm-objdump || command -v objdump); DISOK=0; DISBIN=${RB:-$BIN}
+		[ -n "$od" ] && "$od" -d --no-show-raw-insn "$DISBIN" > "$DIS" 2>/dev/null && [ -s "$DIS" ] && DISOK=1
 	fi
 	if [ $DISOK = 1 ] && [ "$MODE" = full ]; then
 		echo "every instruction of the functions with >= 2% of the samples (% of all samples):"

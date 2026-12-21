@@ -1,0 +1,13 @@
+diff --git a/verus/verus_x2.h b/verus/verus_x2.h
+index becffbc..74da70f 100644
+--- a/verus/verus_x2.h
++++ b/verus/verus_x2.h
+@@ -70,4 +70,8 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
+ 	else
+ #endif
++	/* A53_NOINLINE experiment: keep the S8 A53 inner clhash (<1, 1152 | V23>) out of line at this call site only */
++	if constexpr (N == 1 && CS == (1152 | VERUS_V23)) {
++		[[clang::noinline]] verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
++	} else
+ 	verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
+ 	for (int l = 0; l < N; l++) {

@@ -34,6 +34,9 @@ SUDO=""; [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
 
 if have pkg && [ -d /data/data/com.termux ]; then
   echo "[1/5] Installing build dependencies (Termux)..."
+  # upgrade everything first: installing one package on an outdated Termux can pull in a git or curl
+  # newer than the phone's openssl ("CANNOT LINK EXECUTABLE git: library libcrypto.so.4 not found")
+  DEBIAN_FRONTEND=noninteractive pkg upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold >/dev/null 2>&1 || echo "  pkg: upgrade failed, installing anyway"
   for pk in git clang lld make autoconf automake libtool pkg-config libcurl libjansson openssl zlib binutils; do
     DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$pk" >/dev/null 2>&1 || echo "  pkg: could not install $pk"
   done

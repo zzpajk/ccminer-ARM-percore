@@ -558,8 +558,8 @@ static int verus_lanes_for_this_core(int thr_id, int *sel)
 #endif
 
 
-/* testing aid BUFALIGN (2026-12-21): VERUS_ADDRLOG=1 logs, once per worker thread, where the hot buffers and the
- * hot functions of the lane code sit (address mod 16 / 64 / 128 / 4096). Read once, outside the hash loop. */
+/* testing aid BUFALIGN (2026-12-21): VERUS_ADDRLOG=1 logs, once per worker thread, where the hot hashing
+ * buffers sit (address mod 16 / 64 / 128 / 4096). Read once, outside the hash loop. */
 static int verus_addrlog()
 {
 	static int env = -2;
@@ -828,13 +828,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			verus_addr_log(thr_id, "fixrandex", fixrandex);
 			verus_addr_log(thr_id, "gp", data_key_prand);
 			verus_addr_log(thr_id, "gpx", data_key_prandex);
-			/* the 2.3 per-core defaults: A53 one lane 263296, S8 M2 two lanes 1644174720 */
-			verus_addr_log(thr_id, "fn lanes A53", (const void *)&verus_scan_lanes<263296 | VERUS_V23, 1>);
-			verus_addr_log(thr_id, "fn lanes M2", (const void *)&verus_scan_lanes<1644174720 | VERUS_V23>);
-#ifndef VERUS_FUSE
-			verus_addr_log(thr_id, "fn clhash A53", (const void *)&verusclhash_port2_2_xN<1, (263296 | VERUS_V23) & ~(256 | 262144 | VERUS_PACKBUF)>);
-			verus_addr_log(thr_id, "fn clhash M2", (const void *)&verusclhash_port2_2_xN<2, (1644174720 | VERUS_V23) & ~(256 | 262144 | VERUS_PACKBUF)>);
-#endif
+			/* No function addresses here: the build that logged them (3a8c258) ran the S8 A53 default at ~3,900 cycles
+			 * and ~2,800 instructions per hash (f92cc14: ~3,712 / ~2,650). Taking the address of the static lane / clhash
+			 * functions can change what LTO does with them. Hot code addresses: phone-perf.sh record mode. */
 		}
 	}
 #endif

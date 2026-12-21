@@ -1,0 +1,2 @@
+Android test binaries of 5cfefa9 (hashing code = variants cef462c), built with tools/verus-xbuild.sh.
+clN = clang/lld 18.1.8, 19.1.7, 20.1.8, 21.1.8. For benchmarks only; not for merging.

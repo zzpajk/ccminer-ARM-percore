@@ -558,6 +558,21 @@ static int verus_lanes_for_this_core(int thr_id, int *sel)
 #endif
 
 
+/* testing aid BUFALIGN (2026-12-21): VERUS_ADDRLOG=1 logs, once per worker thread, where the hot buffers and the
+ * hot functions of the lane code sit (address mod 16 / 64 / 128 / 4096). Read once, outside the hash loop. */
+static int verus_addrlog()
+{
+	static int env = -2;
+	if (env == -2) { const char *e = getenv("VERUS_ADDRLOG"); env = (e && e[0] == '1' && !e[1]) ? 1 : 0; }
+	return env;
+}
+static void verus_addr_log(int thr_id, const char *name, const void *p)
+{
+	const uintptr_t a = (uintptr_t)p;
+	applog(LOG_INFO, "Verus addr thread %d: %-16s mod16 %2u mod64 %2u mod128 %3u mod4096 %4u", thr_id, name,
+		(unsigned)(a & 15), (unsigned)(a & 63), (unsigned)(a & 127), (unsigned)(a & 4095));
+}
+
 #ifdef VERUS_X2
 struct verus_scan_ctx {
 	struct work *work; int thr_id; uint32_t max_nonce; unsigned long *hashes_done; uint32_t nonce_buf;
@@ -733,7 +748,8 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 	uint32_t *pdata = work->data;
 	uint32_t *ptarget = work->target;
 
-	alignas(16) uint8_t blockhash_half[64] = { 0 };
+	alignas(16) uint8_t blockhash_stk[64] = { 0 };
+	uint8_t *blockhash_half = blockhash_stk;
 	uint8_t gpuinit = 0;
 	struct timeval tv_start, tv_end, tv_now, diff;
 	double secs, solps;
@@ -782,9 +798,45 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 
 	VerusHashHalf(blockhash_half, (unsigned char*)full_data, 1487);
 	GenNewCLKey((unsigned char*)blockhash_half, data_key);  //data_key a global static 2D array data_key[16][8832];
+	{
+		/* testing aid BUFALIGN (2026-12-21): VERUS_BUFOFF=N (0-4032) moves the hashed 64-byte buffer (the first lane's,
+		 * and the A53's only lane) from this stack frame to byte N of a 4 KB-aligned per-thread heap block. The
+		 * hashing code is the same: it only gets another pointer. Unset: the stack buffer, as before. */
+		static int bufoff = -2;
+		if (bufoff == -2) { const char *e = getenv("VERUS_BUFOFF"); bufoff = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : -1; if (bufoff > 4032) bufoff = 4032;
+			if (bufoff >= 0) applog(LOG_INFO, "VERUS_BUFOFF=%d: hashed buffer at heap offset %d (mod 16 %d, mod 64 %d, mod 128 %d)", bufoff, bufoff, bufoff & 15, bufoff & 63, bufoff & 127); }
+		static __thread unsigned char *bmem = NULL;
+		if (bufoff >= 0 && !bmem && posix_memalign((void **)&bmem, 4096, 4096)) bmem = NULL;
+		if (bufoff >= 0 && bmem) { blockhash_half = bmem + bufoff; memcpy(blockhash_half, blockhash_stk, 64); }
+	}
 #ifdef VERUS_PRISTINE
 	__m128i pristine_key[VERUS_KEY_SIZE128] __attribute__ ((aligned(64)));
 	memcpy(pristine_key, data_key, sizeof(pristine_key));
+#endif
+#ifdef VERUS_X2
+	if (verus_addrlog()) {
+		/* logged here, not in the lane code, so the hash loops compile exactly as without the log */
+		static __thread int logged = 0;
+		if (!logged) {
+			logged = 1;
+			verus_addr_log(thr_id, "blockhash_half", blockhash_half);
+			verus_addr_log(thr_id, "data_key", data_key);
+#ifdef VERUS_PRISTINE
+			verus_addr_log(thr_id, "pristine_key", pristine_key);
+#endif
+			verus_addr_log(thr_id, "fixrand", fixrand);
+			verus_addr_log(thr_id, "fixrandex", fixrandex);
+			verus_addr_log(thr_id, "gp", data_key_prand);
+			verus_addr_log(thr_id, "gpx", data_key_prandex);
+			/* the 2.3 per-core defaults: A53 one lane 263296, S8 M2 two lanes 1644174720 */
+			verus_addr_log(thr_id, "fn lanes A53", (const void *)&verus_scan_lanes<263296 | VERUS_V23, 1>);
+			verus_addr_log(thr_id, "fn lanes M2", (const void *)&verus_scan_lanes<1644174720 | VERUS_V23>);
+#ifndef VERUS_FUSE
+			verus_addr_log(thr_id, "fn clhash A53", (const void *)&verusclhash_port2_2_xN<1, (263296 | VERUS_V23) & ~(256 | 262144 | VERUS_PACKBUF)>);
+			verus_addr_log(thr_id, "fn clhash M2", (const void *)&verusclhash_port2_2_xN<2, (1644174720 | VERUS_V23) & ~(256 | 262144 | VERUS_PACKBUF)>);
+#endif
+		}
+	}
 #endif
 
 	//__builtin_prefetch(&fixrand[0],1,3);

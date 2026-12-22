@@ -1,0 +1,242 @@
+diff --git a/verus/verus_kplace.h b/verus/verus_kplace.h
+new file mode 100644
+index 0000000..3a02b96
+--- /dev/null
++++ b/verus/verus_kplace.h
+@@ -0,0 +1,192 @@
++/* KEYPLACE testing aid (2026-12-22), applied from tools/patches/keyplace.patch; never part of a normal build.
++ * Question: does the physical memory behind the one-lane (Cortex-A53) working key decide how many L1 data misses a
++ * run gets? One process, one worker, the same hashing code; only the key pointer changes, between scan calls:
++ *   A = the normal stack array, B C D E = four separately mapped blocks, page-aligned, with the key at the same
++ *   offset inside its page as on the stack (so only the physical pages differ).
++ * VERUS_KPLACE=WHAT:SEC[:PASSES[:NONCES]]   WHAT = key (working key) or pristine (the restore copy)
++ *   1. NONCES nonces (default 262144) hashed in every region with an easy target: the hits (nonce and full hash,
++ *      recomputed by verus_full_check from the restored key) and the restored key must be identical in all five
++ *   2. PASSES (default 2) times the mirrored order A B C D E E D C B A: one call to settle, then SEC calls of about
++ *      one second, counted with this thread's own hardware counters around the scan call
++ * tools/phone-perf.sh mode "place" runs it and reads the physical page numbers. */
++#ifndef VERUS_KPLACE_H
++#define VERUS_KPLACE_H
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <errno.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/ioctl.h>
++#include <sys/syscall.h>
++#include <linux/perf_event.h>
++
++enum { KP_OFF, KP_VERIFY, KP_WARM, KP_SETTLE, KP_TIMED, KP_DONE };
++enum { KP_NREG = 5, KP_KEYB = 8832, KP_NEV = 7 };
++
++struct verus_kplace {
++	int what, sec, passes; uint32_t nver;            /* settings */
++	unsigned char *block[KP_NREG];                   /* 16 KB each; [0] unused */
++	int ncall, reg, mode; bool ran;                  /* this call */
++	__m128i *stack_key, *stack_pri, *key, *pri;
++	uint32_t vhits, target[8]; uint64_t vdig;        /* verification */
++	uint32_t hits0; uint64_t dig0; bool bad;
++	int fd; uint64_t t0, c0;                         /* counters */
++	uint64_t sum[KP_NEV], hashes, wall, cpu; double lmin, lmax; bool mux;
++};
++static __thread struct verus_kplace *kp_state = NULL;
++
++static uint64_t kp_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
++
++static int kp_open_counters()
++{
++	/* the A53 has a cycle counter and six event counters: ARMv8 PMU event numbers */
++	static const unsigned ev[KP_NEV] = { 0x11, 0x08, 0x03, 0x04, 0x10, 0x17, 0x05 };   /* cycles, instructions, L1D refill,
++		L1D access, branch mispredict, L2D refill, L1D TLB refill */
++	int lead = -1;
++	for (int i = 0; i < KP_NEV; i++) {
++		struct perf_event_attr a; memset(&a, 0, sizeof(a)); a.size = sizeof(a);
++		a.type = i ? PERF_TYPE_RAW : PERF_TYPE_HARDWARE; a.config = i ? ev[i] : PERF_COUNT_HW_CPU_CYCLES;
++		a.disabled = i == 0; a.read_format = PERF_FORMAT_GROUP | PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
++		const int fd = (int)syscall(__NR_perf_event_open, &a, 0, -1, lead, 0);
++		if (fd < 0) { applog(LOG_WARNING, "KPLACE counters unavailable (event %d: %s): time only", i, strerror(errno)); if (lead >= 0) close(lead); return -1; }
++		if (i == 0) lead = fd;
++	}
++	return lead;
++}
++
++static void kp_map(const char *name, const void *p, size_t len)
++{
++	applog(LOG_INFO, "KPLACE map %s va=%llx len=%u", name, (unsigned long long)(uintptr_t)p, (unsigned)len);
++}
++
++static void kp_use_region(struct verus_kplace *k, int r)
++{
++	k->reg = r; k->key = k->stack_key; k->pri = k->stack_pri;
++	if (!r) return;
++	__m128i *src = k->what ? k->stack_pri : k->stack_key;
++	__m128i *dst = (__m128i *)(k->block[r] + ((uintptr_t)src & 4095));
++	memcpy(dst, k->stack_pri, KP_KEYB);              /* the stack pristine copy is never written after it is made */
++	if (k->what) k->pri = dst; else k->key = dst;
++}
++
++/* before the scan, once per scanhash_verus call: which region this call uses */
++static struct verus_kplace *verus_kplace_begin(__m128i *key, __m128i *pri, const void *buf, const void *fr, const void *fre,
++	uint32_t *target, uint32_t *max_nonce)
++{
++	static int env = -1; static char what[16]; static int sec = 0, passes = 2; static unsigned nver = 262144;
++	if (env < 0) {
++		const char *e = getenv("VERUS_KPLACE"); env = 0;
++		if (e && sscanf(e, "%15[a-z]:%d:%d:%u", what, &sec, &passes, &nver) >= 2 && sec > 0 && passes > 0 && nver >= 1024
++			&& (!strcmp(what, "key") || !strcmp(what, "pristine"))) env = 1;
++		else if (e) applog(LOG_WARNING, "VERUS_KPLACE=%s not understood, ignored", e);
++	}
++	if (!env) return NULL;
++	struct verus_kplace *k = kp_state;
++	if (!k) {
++		k = kp_state = (struct verus_kplace *)calloc(1, sizeof(*k)); if (!k) return NULL;
++		k->what = what[0] == 'p'; k->sec = sec; k->passes = passes; k->nver = nver; k->mode = KP_VERIFY; k->fd = kp_open_counters();
++		/* first touch in random steps: a few unrelated pages in between, so that the blocks do not all get the same
++		 * run of neighbouring physical pages */
++		unsigned seed = (unsigned)(kp_ns(CLOCK_MONOTONIC) ^ getpid());
++		unsigned char *pad = (unsigned char *)mmap(NULL, 256 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		int np = 0;
++		for (int r = 1; r < KP_NREG; r++) {
++			k->block[r] = (unsigned char *)mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++			if (k->block[r] == MAP_FAILED || pad == MAP_FAILED) { applog(LOG_WARNING, "KPLACE mmap failed, stopped"); k->mode = KP_OFF; return NULL; }
++			for (int i = 0; i < 4; i++) {
++				for (int j = rand_r(&seed) >> 7 & 3; j > 0; j--) pad[4096 * (size_t)np++] = 1;
++				k->block[r][4096 * (size_t)i] = 1;
++			}
++			memset(k->block[r], 0, 16384);
++		}
++		applog(LOG_INFO, "KPLACE %s, %d s per segment, %d pass(es) of ABCDEEDCBA, %u nonces per region checked first", k->what ? "pristine" : "key", sec, passes, nver);
++		const __m128i *moved = k->what ? pri : key;
++		kp_map("A", moved, KP_KEYB);
++		for (int r = 1; r < KP_NREG; r++) { char n[2] = { (char)('A' + r), 0 }; kp_map(n, k->block[r] + ((uintptr_t)moved & 4095), KP_KEYB); }
++		kp_map(k->what ? "key" : "pristine", k->what ? key : pri, KP_KEYB);
++		kp_map("buf", buf, 64); kp_map("fixrand", fr, 64); kp_map("fixrandex", fre, 64);
++	}
++	if (k->mode == KP_OFF) return NULL;
++	k->stack_key = key; k->stack_pri = pri; k->ran = false; *max_nonce = UINT32_MAX;
++	const int per = k->sec + 1, tot = 10 * k->passes, n = k->ncall++;
++	int r = 0;
++	if (n == 0) {
++		k->mode = KP_VERIFY; k->vhits = 0; k->vdig = 1469598103934665603ull; *max_nonce = k->nver;
++		memcpy(k->target, target, 32); memset(target, 0xff, 32); target[7] = 0x0fffffff;
++	} else if (n <= KP_NREG) { k->mode = KP_WARM; r = n - 1; }
++	else if (n - 1 - KP_NREG < tot * per) {
++		const int s = (n - 1 - KP_NREG) / per, i = s % 10; r = i < 5 ? i : 9 - i;
++		k->mode = (n - 1 - KP_NREG) % per ? KP_TIMED : KP_SETTLE;
++		if (k->mode == KP_SETTLE) { memset(k->sum, 0, sizeof(k->sum)); k->hashes = k->wall = k->cpu = 0; k->lmin = 1e9; k->lmax = 0; k->mux = false; }
++	} else k->mode = KP_DONE;
++	kp_use_region(k, r);
++	return k;
++}
++
++/* right before / right after the timed scan call */
++static inline void verus_kplace_start(struct verus_kplace *k)
++{
++	static __thread int logged = 0;
++	if (!logged) {   /* the stack just below scanhash_verus' frame: the lane loop's and the hash rounds' frames */
++		logged = 1; uintptr_t sp = 0;
++#ifdef __aarch64__
++		__asm__ volatile("mov %0, sp" : "=r"(sp));
++#endif
++		kp_map("frames", (const void *)(sp - 8192), 8192);
++	}
++	k->ran = true; if (k->mode != KP_TIMED) return;
++	k->t0 = kp_ns(CLOCK_MONOTONIC); k->c0 = kp_ns(CLOCK_THREAD_CPUTIME_ID);
++	if (k->fd >= 0) { ioctl(k->fd, PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP); ioctl(k->fd, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP); }
++}
++
++static void kp_mix(struct verus_kplace *k, uint32_t v) { for (int i = 0; i < 4; i++) { k->vdig ^= (v >> (8 * i)) & 255; k->vdig *= 1099511628211ull; } }
++
++/* after the scan. true: run the scan again from *nonce_buf (verification only) */
++static bool verus_kplace_end(struct verus_kplace *k, uint32_t *target, uint8_t *valid_nonces, const uint32_t *vhash,
++	unsigned long *hashes_done, uint32_t *nonce_buf)
++{
++	if (k->mode == KP_TIMED && k->ran) {
++		struct { uint64_t nr, en, run, v[KP_NEV]; } b; memset(&b, 0, sizeof(b));
++		if (k->fd >= 0) { ioctl(k->fd, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP); if (read(k->fd, &b, sizeof(b)) != (ssize_t)sizeof(b)) k->mux = true; }
++		k->cpu += kp_ns(CLOCK_THREAD_CPUTIME_ID) - k->c0; k->wall += kp_ns(CLOCK_MONOTONIC) - k->t0;
++		static __thread uint64_t en = 0, run = 0;    /* the two times are totals: RESET does not clear them */
++		if (b.en - en != b.run - run) k->mux = true;
++		en = b.en; run = b.run;
++		for (int i = 0; i < KP_NEV; i++) k->sum[i] += b.v[i];
++		k->hashes += *hashes_done;
++		const double l = (double)b.v[2] / (double)*hashes_done; if (l < k->lmin) k->lmin = l; if (l > k->lmax) k->lmax = l;
++		const int n = k->ncall - 2 - KP_NREG, per = k->sec + 1, s = n / per;
++		if (n % per == k->sec) {
++			const double h = (double)k->hashes;
++			applog(LOG_INFO, "KPLACE seg pass=%d pos=%d reg=%c hashes=%llu cyc=%.2f ins=%.2f l1miss=%.3f l1acc=%.2f brmiss=%.2f l2miss=%.4f dtlb=%.3f l1min=%.3f l1max=%.3f mhz=%.0f cpu=%.2f khs=%.2f khscpu=%.2f%s",
++				s / 10 + 1, s % 10 + 1, 'A' + k->reg, (unsigned long long)k->hashes, k->sum[0] / h, k->sum[1] / h, k->sum[2] / h, k->sum[3] / h, k->sum[4] / h,
++				k->sum[5] / h, k->sum[6] / h, k->lmin, k->lmax, k->sum[0] * 1e3 / (double)k->cpu, 100.0 * k->cpu / k->wall, h * 1e6 / k->wall, h * 1e6 / k->cpu, k->mux ? " MULTIPLEXED" : "");
++			if (s + 1 == 10 * k->passes) applog(LOG_INFO, "KPLACE done");
++		}
++		return false;
++	}
++	if (k->mode != KP_VERIFY) return false;
++	if (!k->ran) { applog(LOG_WARNING, "KPLACE needs the one-lane path (an A53/A55, or VERUS_LANES=1 VERUS_SEL1=263296), stopped"); goto stop; }
++	if (*valid_nonces) { k->vhits++; kp_mix(k, (uint32_t)*hashes_done); for (int i = 0; i < 8; i++) kp_mix(k, vhash[i]); *valid_nonces = 0; }
++	*nonce_buf = (uint32_t)*hashes_done;
++	if (*nonce_buf < k->nver) return true;
++	{
++		const bool keyok = !memcmp(k->key, k->stack_pri, KP_KEYB) && !memcmp(k->pri, k->stack_pri, KP_KEYB);
++		if (!k->reg) { k->hits0 = k->vhits; k->dig0 = k->vdig; }
++		const bool ok = keyok && k->vhits && k->vhits == k->hits0 && k->vdig == k->dig0; if (!ok) k->bad = true;
++		applog(LOG_INFO, "KPLACE check reg=%c nonces=%u hits=%u digest=%016llx key-restored=%s %s", 'A' + k->reg, k->nver, k->vhits,
++			(unsigned long long)k->vdig, keyok ? "yes" : "NO", ok ? "same" : "DIFFERENT");
++	}
++	if (k->reg + 1 < KP_NREG) { kp_use_region(k, k->reg + 1); k->vhits = 0; k->vdig = 1469598103934665603ull; *nonce_buf = 0; return true; }
++	applog(LOG_INFO, "KPLACE check %s", k->bad ? "FAIL: hashes differ between regions, stopped" : "PASS: identical hashes in all five regions");
++	if (!k->bad) applog(LOG_INFO, "KPLACE ready"); else k->mode = KP_OFF;
++	memcpy(target, k->target, 32); *hashes_done = 1;
++	return false;
++stop:
++	memcpy(target, k->target, 32); k->mode = KP_OFF; *valid_nonces = 0;
++	return false;
++}
++#endif
+diff --git a/verus/verusscan.cpp b/verus/verusscan.cpp
+index 845d2ef..b79d743 100644
+--- a/verus/verusscan.cpp
++++ b/verus/verusscan.cpp
+@@ -29,6 +29,7 @@ extern "C"
+ }
+ #include "verus_x2.h"
+ #include "verus_sort.h"
++#include "verus_kplace.h"
+ 
+ enum
+ {
+@@ -813,6 +814,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+ 	__m128i pristine_key[VERUS_KEY_SIZE128] __attribute__ ((aligned(64)));
+ 	memcpy(pristine_key, data_key, sizeof(pristine_key));
+ #endif
++	struct verus_kplace *kp = verus_kplace_begin(data_key, pristine_key, blockhash_half, fixrand, fixrandex, ptarget, &max_nonce);
+ #ifdef VERUS_X2
+ 	if (verus_addrlog()) {
+ 		/* logged here, not in the lane code, so the hash loops compile exactly as without the log */
+@@ -853,6 +855,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+ 		(pre1 ? verusclhash_port2_3_nojournal_pre : verusclhash_port2_3_nojournal) :
+ 		(pre1 ? verusclhash_port2_2_nojournal_pre : verusclhash_port2_2_nojournal);
+ #endif
++kp_again:
+ #ifdef VERUS_X2
+ 	int sel = 0;
+ 	if (verus_lanes_for_this_core(thr_id, &sel) > 1)
+@@ -1024,6 +1027,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+ 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
+ 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
+ 				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
++			if (kp) { c.data_key = kp->key; c.pristine = kp->pri; verus_kplace_start(kp); }
+ 			if (v23) {
+ 				/* VerusHash 2.3: the A53 / A55 defaults have a 2.3 form; other VERUS_SEL1 values run SEL 128 */
+ 				switch (use1) {
+@@ -1137,6 +1141,7 @@ next_nonce:
+ 
+ 
+ out:
++	if (kp && verus_kplace_end(kp, ptarget, &work->valid_nonces, vhash, hashes_done, &nonce_buf)) { gettimeofday(&tv_start, NULL); goto kp_again; }
+ 	gettimeofday(&tv_end, NULL);
+ 
+ 	pdata[NONCE_OFT] = ((uint32_t*)full_data)[NONCE_OFT] + 1;

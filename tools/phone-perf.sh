@@ -10,6 +10,10 @@
 #            task-clock (simpleperf stat -t), its run / runqueue-wait time (schedstat) and its kH/s; plus the online
 #            CPUs and where every miner thread ran. Tells clock loss (cycles per task-clock), lost CPU time
 #            (task-clock per wall second, runqueue wait) and real slowdown (cycles per hash) apart.
+#            | place: KEYPLACE (A53, one process per listed sel; needs bin=NAME built with tools/patches/keyplace.patch).
+#            sels = a list of key / pristine: that key moves between the stack (A) and four page-aligned blocks (B-E)
+#            inside one process, order ABCDEEDCBA, "seconds" per segment, passes=N times (default 2). Counters are the
+#            miner's own; this script adds the physical page numbers. Analysis: tools/keyplace-report.py CONSOLE_LOG
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -31,7 +35,7 @@ set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate or tid"; exit 2;; esac
+case "$MODE" in stat|record|both|full|ablate|tid|place) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid or place"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1,bin:verus-pgo23"; exit 2;; esac
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
@@ -127,7 +131,39 @@ fi
 
 # VERUS_* settings go to the environment in every mode (before 2026-11-30 only tid mode did, so stat / record
 # runs given VERUS_V23=1 measured 2.2)
-MA=(); for a in "$@"; do case "$a" in VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
+MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
+if [ "$MODE" = place ]; then
+	grep -q VERUS_KPLACE "$BIN" || { echo "$BIN has no VERUS_KPLACE: build it with --side=NAME:COMMIT+keyplace.patch and pass bin=NAME"; exit 1; }
+	MP=""; trap '[ -n "$MP" ] && kill "$MP" 2>/dev/null' EXIT
+	pfns() { # address bytes -> physical page number (hex) of every page, "-" = not present
+		local first=$(($1 / 4096)) n v o=""; n=$((($1 + $2 - 1) / 4096 - first + 1))
+		for v in $(asroot 20 "dd if=/proc/$MP/pagemap bs=8 skip=$first count=$n 2>/dev/null" | od -An -v -tx8 -w8); do
+			v=$((16#$v)); [ $((v >> 63 & 1)) = 1 ] && o="$o,$(printf '%x' $((v & 0x7fffffffffffff)))" || o="$o,-"; done; echo "${o#,}"; }
+	pages() { # label: every buffer the miner listed
+		grep -oE 'KPLACE map .*' "$LOG" | while read -r _ _ name va len; do
+			va=$((16#${va#va=})); echo "PAGES $1 $name offset=$((va % 4096)) len=${len#len=} pfn=$(pfns $va "${len#len=}")"; done; }
+	for d in /sys/devices/system/cpu/cpu${CPUS%%,*}/cache/index*; do [ -r "$d/size" ] && echo "cache L$(cat "$d/level") $(cat "$d/type"): $(cat "$d/size"), $(cat "$d/ways_of_associativity" 2>/dev/null) ways, line $(cat "$d/coherency_line_size" 2>/dev/null)"; done
+	n=0
+	for cpu in $(echo "$CPUS" | tr ',' ' '); do for sel in $(echo "$SELS" | tr ',' ' '); do
+		case "$sel" in key|pristine) ;; *) echo "place mode: sels must be key or pristine"; exit 2;; esac
+		n=$((n + 1)); LOG="$HOME/verus-runs/perf-place-miner.log"
+		VERUS_KPLACE="$sel:$SEC:${PLACEN:-2}" "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
+		MP=$!
+		for i in $(seq 60); do sleep 1; kill -0 "$MP" 2>/dev/null || break; grep -qE 'KPLACE (ready|.*stopped)' "$LOG" && break; done
+		echo; echo "===== $(ts) process $n: cpu$cpu, $sel, pid $MP"
+		grep -oE 'KPLACE .*' "$LOG"
+		if ! grep -q 'KPLACE ready' "$LOG" || grep -q 'counters unavailable' "$LOG"; then echo "PLACE FAILED: the miner did not get ready, or has no counters"; tail -5 "$LOG"; kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; exit 1; fi
+		p0=$(pages start); echo "$p0"
+		for i in $(seq $((${PLACEN:-2} * 10 * (SEC + 1) / 5 + 24))); do sleep 5; kill -0 "$MP" 2>/dev/null || break; grep -q 'KPLACE done' "$LOG" && break; done
+		grep -oE 'KPLACE (seg|done).*' "$LOG"; grep -q 'KPLACE done' "$LOG" || echo "PLACE INCOMPLETE"
+		p1=$(pages end); [ "${p1//PAGES end/PAGES start}" = "$p0" ] && echo "PAGES unchanged at the end" || echo "$p1"
+		grep -E 'disagrees' "$LOG" | head -3
+		echo "clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) MHz"
+		kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; sleep 3
+	done; done
+	echo; echo "$(ts) done"; exit 0
+fi
+
 if [ "$MODE" = tid ]; then
 	N=$(echo "$CPUS" | tr ',' '\n' | wc -l); M0=${CPUS%%,*}; export VERUS_PIN="$CPUS"   # thread i on the i-th listed CPU; the first is measured
 	case "$SELS" in default) PASSES=6;; *[!0-9]*) echo "tid mode: sels is the number of passes"; exit 2;; *) PASSES=$SELS;; esac

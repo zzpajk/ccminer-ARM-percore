@@ -42,7 +42,7 @@ for o in "$@"; do
 	case "$o" in
 		VERUS_SELMAP=*)
 			case "${o#*=}" in ''|*[!0-9a-fA-F:=,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
-		VERUS_SEL=*|VERUS_SEL1=*|VERUS_LANES=*|VERUS_PRE1=*|VERUS_X3=*|VERUS_SORT=*|VERUS_V23=*|VERUS_EXACT_TARGET=*)
+		VERUS_SEL=*|VERUS_SEL1=*|VERUS_LANES=*|VERUS_PRE1=*|VERUS_X3=*|VERUS_SORT=*|VERUS_V23=*|VERUS_EXACT_TARGET=*|VERUS_KEYPICK=*)
 			case "${o#*=}" in ''|*[!0-9]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
 		VERUS_PIN=*)   # miner thread i on the i-th listed CPU, e.g. VERUS_PIN=0,1,2,3,4,6,7 with -t 7
 			case "${o#*=}" in ''|*[!0-9,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
@@ -362,5 +362,5 @@ grep -q 'Accounting: ' "$LOG" && echo "$(ts) workers after the first 5 summaries
 	END { if (!n) { print "n/a"; exit } printf "total %.1f |", tot / n; for (j = 1; j <= m; j++) { t = nm[j]; printf " %s %.1f %.2f%% %s |", t, h[t] / n, c[t] / n, (c[t] > 0 ? sprintf("%.1f", h[t] / c[t] * 100) : "n/a") } printf " %d summaries", n }')"
 snap_report
 grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
-echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40
+echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40; grep -oE 'VERUS_KEYPICK: .*' "$LOG" | sort | uniq | head -20
 if [ "$THERM" != 0 ]; then therm_report; fi

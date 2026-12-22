@@ -197,10 +197,10 @@ index 0000000..3a02b96
 +}
 +#endif
 diff --git a/verus/verusscan.cpp b/verus/verusscan.cpp
-index 845d2ef..b79d743 100644
+index 6223a11..0bdc836 100644
 --- a/verus/verusscan.cpp
 +++ b/verus/verusscan.cpp
-@@ -29,6 +29,7 @@ extern "C"
+@@ -32,6 +32,7 @@ extern "C"
  }
  #include "verus_x2.h"
  #include "verus_sort.h"
@@ -208,7 +208,7 @@ index 845d2ef..b79d743 100644
  
  enum
  {
-@@ -813,6 +814,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+@@ -906,6 +907,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  	__m128i pristine_key[VERUS_KEY_SIZE128] __attribute__ ((aligned(64)));
  	memcpy(pristine_key, data_key, sizeof(pristine_key));
  #endif
@@ -216,7 +216,7 @@ index 845d2ef..b79d743 100644
  #ifdef VERUS_X2
  	if (verus_addrlog()) {
  		/* logged here, not in the lane code, so the hash loops compile exactly as without the log */
-@@ -853,6 +855,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+@@ -946,6 +948,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  		(pre1 ? verusclhash_port2_3_nojournal_pre : verusclhash_port2_3_nojournal) :
  		(pre1 ? verusclhash_port2_2_nojournal_pre : verusclhash_port2_2_nojournal);
  #endif
@@ -224,15 +224,15 @@ index 845d2ef..b79d743 100644
  #ifdef VERUS_X2
  	int sel = 0;
  	if (verus_lanes_for_this_core(thr_id, &sel) > 1)
-@@ -1024,6 +1027,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
- 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
- 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
+@@ -1119,6 +1122,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
+ 			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL unless VERUS_KEYPICK is set */
+ 			if (kpk) verus_keypick_begin(kpk, &c, data_key, pristine_key);
 +			if (kp) { c.data_key = kp->key; c.pristine = kp->pri; verus_kplace_start(kp); }
+ one_again:
  			if (v23) {
  				/* VerusHash 2.3: the A53 / A55 defaults have a 2.3 form; other VERUS_SEL1 values run SEL 128 */
- 				switch (use1) {
-@@ -1137,6 +1141,7 @@ next_nonce:
+@@ -1235,6 +1239,7 @@ next_nonce:
  
  
  out:

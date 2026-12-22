@@ -199,6 +199,20 @@ jobs:
           grep -q 'VerusHash 2.3' v23.log
           hs=$(grep -E '^[0-9]+$' v23.log | tail -1)
           echo "build-verus.sh VERUS_V23=1 ok, 1T ${hs:-NONE} H/s" | tee -a difftest.txt
+      - name: KEYPLACE patch (tools/patches/keyplace.patch, benchmark only)
+        run: |
+          # the one-lane code with its working key / pristine key in five memory regions: identical hashes, key restored
+          rm -rf ~/kplace; mkdir ~/kplace; git archive HEAD | tar -x -C ~/kplace
+          patch -s -p1 -d ~/kplace < tools/patches/keyplace.patch
+          VERUS_WORK=~/kplace-work bash ~/kplace/build-verus.sh --system-clang | tail -3
+          for w in key pristine; do
+            VERUS_V23=1 VERUS_LANES=1 VERUS_SEL1=263296 VERUS_KPLACE=$w:1:1 ~/kplace/ccminer-verus -a verus --benchmark -t 1 --time-limit 40 --no-color > kplace-$w.log 2>&1 || true
+            grep -oE 'KPLACE (check|counters|ready|done).*' kplace-$w.log
+            [ "$(grep -c 'KPLACE seg' kplace-$w.log)" = 10 ]
+            echo "keyplace $w: $(grep -oE 'KPLACE check PASS.*' kplace-$w.log)" | tee -a difftest.txt
+            grep -q 'KPLACE check PASS' kplace-$w.log
+            ! grep -q 'disagrees' kplace-$w.log
+          done
       - name: Worker accounting (--summary-interval)
         run: |
           # each summary must report every thread's interval rate (no zeros) and an Accounting line with CPU time

@@ -18,6 +18,13 @@
 # temperatures, cooling devices and the cpuset with shell builtins only (no process except one sleep).
 # Both modes take one root snapshot 5 min after the start and one at the end, and report from the difference: CPU
 # time per CPU and per process (this script included), interrupts, and each CPU's mean clock (cpufreq time_in_state).
+# S8: the M2 cores' own sensor is "mngs-thermal" (APOLLO is the A53s'); logs before PR #48 show APOLLO only. The
+# kernel caps the M2 clock from 55 C on mngs-thermal (about 57 C on APOLLO) and releases it at 54 C.
+# WATCH_THERMAL=N (1-60): thermal log for a phone that throttles for no visible reason. Read-only, needs root to see
+# everything. One shell process (builtins + sleep) records every N seconds, from before the miner starts to the end:
+# every thermal zone without a name filter, every active cooling device, the clock limits of each cpufreq policy and the
+# clock the fastest cluster really used, battery temperature / status, and every change of a trip point. It also prints
+# all settings of the zones (trip points, bound cooling devices, governor) before the start and at the end.
 set -u
 MIN="${1:-120}"; MODE="${2:-widen}"; CAPMHZ=""
 # MODE may carry ",capNNNN": cap the fast cores (all CPUs above the slowest cluster) at NNNN MHz (root)
@@ -30,7 +37,7 @@ case "$CAPMHZ" in *[!0-9]*) echo "bad cap value $CAPMHZ"; exit 2;; esac
 case "$STS" in ''|*[!0-9]*|0) STS=300;; esac
 case "$MIN" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac
 MOPTS=(); WANTBIN=""
-POOL=""; WORKER=""; STUNE=0; LITE=0
+POOL=""; WORKER=""; STUNE=0; LITE=0; THERM=0
 for o in "$@"; do
 	case "$o" in
 		VERUS_SELMAP=*)
@@ -42,6 +49,7 @@ for o in "$@"; do
 		VERUS_X4=*|VERUS_X5=*)   # 0, 1, or 0xMASK (four or five lanes on those CPUs only)
 			case "${o#*=}" in 0|1|0x[0-9a-fA-F]|0x[0-9a-fA-F][0-9a-fA-F]) export "$o";; *) echo "bad value in $o"; exit 2;; esac;;
 		WATCH_LITE=[01]) LITE=${o#*=};;
+		WATCH_THERMAL=[1-9]|WATCH_THERMAL=[1-5][0-9]|WATCH_THERMAL=60) THERM=${o#*=};;
 		stune) STUNE=1;;   # apply the scheduler settings of github.com/iSonik/S9-Tweak- (root; restored at the end)
 		pool=*) # a real pool session on a local-network stratum, only at the user's explicit request
 			# only a stratum on the local network (private IPv4 address): test phones never mine on a public pool
@@ -111,7 +119,7 @@ freqs() { local o="" c; for c in $C/cpu[0-9]*; do o="$o $(( $(cat $c/cpufreq/sca
 caps() { local o="" c mx sm; for c in $C/cpu[0-9]*; do mx=$(cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null); sm=$(cat $c/cpufreq/scaling_max_freq 2>/dev/null)
 	[ -n "$mx" ] && [ -n "$sm" ] && [ "$sm" -lt "$mx" ] && o="$o ${c##*/}:$((sm/1000))/$((mx/1000))"; done; echo "${o# }"; }
 temps() { local o="" z t v n=0; for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); v=$(cat $z/temp 2>/dev/null)
-	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
+	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*mngs*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
 	[ -n "$v" ] || continue; [ "$v" -gt 1000 ] && v=$((v/1000)); o="$o $t=${v}C"; n=$((n+1)); [ $n -ge 6 ] && break; done; echo "${o# }"; }
 # hottest CPU-type thermal zone in whole degrees C (empty if none readable)
 tmax() { temps | tr ' ' '\n' | sed -n 's/.*=\([0-9-]*\)C$/\1/p' | sort -n | tail -1; }
@@ -160,7 +168,7 @@ snap_report() {
 # --- light sampling: shell builtins only, results in the variables L_*
 L_ZONES=(); L_ZNAMES=()
 lite_init() { local z t; for z in /sys/class/thermal/thermal_zone*; do t=""; read -r t < "$z/type"; [ -n "$t" ] || continue
-	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
+	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*mngs*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
 	L_ZONES+=("$z/temp"); L_ZNAMES+=("$t"); [ ${#L_ZONES[@]} -ge 6 ] && break; done; } 2>/dev/null
 lite_sample() {
 	local c v mx i m x
@@ -178,6 +186,48 @@ lite_sample() {
 	while read -r i v; do [ "$i" = Cpus_allowed_list: ] && { L_AL=$v; break; }; done < "/proc/$MP/status"
 	L_MHZ=${L_MHZ# }; L_CAPS=${L_CAPS# }; L_TEMPS=${L_TEMPS# }; L_COOL=${L_COOL# }
 } 2>/dev/null
+# --- WATCH_THERMAL: both parts run in Android's sh as root (or our own sh without root) and only read
+THLOG="$HOME/verus-runs/.thermal"; rm -f "$THLOG" "$THLOG.stop"
+THINFO='
+cd /sys/class/thermal || exit
+for z in thermal_zone*; do
+	echo "  $z:"
+	for f in $z/*; do [ -f $f ] || continue; case $f in */uevent|*/emul_temp) continue;; esac
+		v=$(cat $f 2>/dev/null) && echo "${f##*/}=$v"; done | tr "\n" " " | cut -c1-1500 | sed "s/^/    /"; echo
+	for l in $z/cdev[0-9]*; do [ -d $l ] && echo "    ${l##*/} -> $(cat $l/type) trip $(cat ${l}_trip_point 2>/dev/null) weight $(cat ${l}_weight 2>/dev/null)"; done
+done
+for d in cooling_device*; do echo "  $d: $(cat $d/type) $(cat $d/cur_state)/$(cat $d/max_state)"; done
+for p in /sys/devices/system/cpu/cpufreq/policy*; do echo "  ${p##*/}: cpus $(cat $p/related_cpus) gov $(cat $p/scaling_governor) limits $(cat $p/scaling_min_freq)-$(cat $p/scaling_max_freq) of $(cat $p/cpuinfo_min_freq)-$(cat $p/cpuinfo_max_freq)"; done
+for f in /sys/power/cpufreq_max_limit /sys/power/cpufreq_min_limit /sys/class/power_supply/battery/siop_level; do [ -r $f ] && echo "  $f=$(cat $f)"; done
+for f in /sys/class/hwmon/hwmon*/temp*_input; do [ -r $f ] && echo "  $f ($(cat ${f%/*}/name))=$(cat $f)"; done
+echo "  battery: $(for f in temp temp_adc temp_ambient status health online charge_type current_now voltage_now; do [ -r /sys/class/power_supply/battery/$f ] && echo "$f=$(cat /sys/class/power_supply/battery/$f)"; done | tr "\n" " ")"
+echo "  thermal processes: $(ps -A 2>/dev/null | grep -iE "therm|siop|ssrm" | tr -s " " | cut -c1-90 | tr "\n" ";")"
+echo "  properties: $(getprop 2>/dev/null | grep -iE "therm|siop|ssrm" | tr "\n" " " | cut -c1-600)"
+echo "  kernel log:"; dmesg 2>/dev/null | grep -iE "therm|tmu|throttl|siop" | tail -25 | cut -c1-180 | sed "s/^/    /"
+'
+# $1 = start (epoch s), $2 = step (s), $3 = longest run (s), $4 = stop file. No process per sample except sleep.
+THLOOP='
+t0=$1; st=$2; mx=$3; stop=$4; s0=$SECONDS; T=/sys/class/thermal; P=""; hi=0
+for p in /sys/devices/system/cpu/cpufreq/policy*; do m=0; read -r m < $p/cpuinfo_max_freq; [ "$m" -ge "$hi" ] && { hi=$m; P=$p; }; done
+otr=""; ots=""; n=0
+while [ ! -e "$stop" ] && [ $((SECONDS - s0)) -lt $mx ]; do
+	z=""; tr=""; for d in $T/thermal_zone*; do y="?"; v="?"; read -r y < $d/type; read -r v < $d/temp; z="$z $y=$v"
+		for f in $d/trip_point_*_temp; do v=""; read -r v < $f && { i=${f##*trip_point_}; tr="$tr $y.${i%_temp}=$v"; }; done; done
+	c=""; for d in $T/cooling_device*; do v=0; read -r v < $d/cur_state; [ "$v" -gt 0 ] && { y=""; read -r y < $d/type; c="$c $y:$v"; }; done
+	l=""; for p in /sys/devices/system/cpu/cpufreq/policy*; do a="?"; b="?"; read -r a < $p/scaling_cur_freq; read -r b < $p/scaling_max_freq; l="$l ${p##*/policy}:${a%000}/${b%000}"; done
+	b=""; for f in temp status siop_level; do v=""; read -r v < /sys/class/power_supply/battery/$f; b="$b $f=$v"; done
+	ts=""; r=""; while read -r a v; do ts="$ts $a:$v"; for o in $ots; do [ "${o%%:*}" = "$a" ] && [ "$v" -gt "${o##*:}" ] && r="$r ${a%000}:$((v - ${o##*:}))"; done; done < $P/stats/time_in_state
+	ots=$ts
+	[ "$tr" != "$otr" ] && { echo "$((t0 + SECONDS - s0)) TRIPS$tr"; otr=$tr; }
+	echo "$((t0 + SECONDS - s0)) |$z | cur/limit$l | fast cluster MHz:ticks$r | cooling${c:- none} | battery$b"
+	n=$((n + 1)); w=$((s0 + n * st - SECONDS)); [ $w -gt 0 ] && sleep $w
+done
+'
+therm_root() { if [ -n "$SU" ]; then "$SU" -c "$1" </dev/null 2>/dev/null; else sh -c "$1" </dev/null 2>/dev/null; fi; }
+therm_info() { echo "$(ts) thermal settings, $1 ($([ -n "$SU" ] && echo root || echo "no root, may be incomplete")):"; therm_root "$THINFO"; }
+therm_start() { therm_root "set -- $(date +%s) $THERM $((MIN * 60 + 120)) $THLOG.stop; $THLOOP" > "$THLOG" & }
+therm_report() { local t r; touch "$THLOG.stop"; echo "$(ts) thermal log, one line every $THERM s (temperatures in the unit of the kernel):"
+	while read -r t r; do printf '%(%T)T %s\n' "$t" "$r"; done < "$THLOG"; therm_info "end"; }
 ORIG=$(cat "$F" 2>/dev/null)
 echo "$(ts) binary $BIN; extra options: ${*:-none}"
 echo "$(ts) binary sha256 $(sha256sum "$BIN" 2>/dev/null | cut -c1-64), mtime $(date -r "$BIN" "+%F %T" 2>/dev/null)"
@@ -206,6 +256,7 @@ if [ -n "$CAPMHZ" ]; then
 	echo "$(ts) fast cores capped at $((CAPF/1000)) MHz:$CAPPED (read back: $(for c in $CAPPED; do printf '%s ' $(( $(cat $C/$c/cpufreq/scaling_max_freq) / 1000 )); done))"
 fi
 LOG="$HOME/verus-runs/cpuwatch-miner.log"
+[ "$THERM" != 0 ] && { therm_info "before the start"; therm_start; sleep $((THERM + 1)); }
 echo "$(date '+%F %T') variant environment: $(env | grep -E '^VERUS_(SEL|SEL1|LANES|PRE1|X3|SELMAP|SORT|V23)=' | tr '\n' ' ')(empty = built-in defaults)"
 if [ -n "$POOL" ]; then
 	echo "$(date '+%F %T') POOL session on $POOL as $WORKER (password x)"
@@ -214,7 +265,7 @@ else
 "$BIN" -a verus --benchmark -t "$NCPU" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
 fi
 MP=$!
-cleanup() { kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null
+cleanup() { kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; [ "$THERM" != 0 ] && touch "$THLOG.stop"
 	if [ "$MODE" = widen ] && [ -n "$ORIG" ]; then timeout 15 "$SU" -c "echo $ORIG > $F" </dev/null && echo "$(ts) foreground cpuset restored to $ORIG"; fi
 	if [ "$STUNE" = 1 ] && [ -s "$ST_SAVE" ]; then
 		timeout 30 "$SU" -c "while IFS== read f old new; do echo \$old > \$f; done < $ST_SAVE" </dev/null 2>/dev/null; echo "$(ts) stune values restored"; rm -f "$ST_SAVE"; fi
@@ -312,3 +363,4 @@ grep -q 'Accounting: ' "$LOG" && echo "$(ts) workers after the first 5 summaries
 snap_report
 grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
 echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40
+if [ "$THERM" != 0 ]; then therm_report; fi

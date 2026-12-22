@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <assert.h>
 //#include <stringlib.h>   // dmi
 #define VERUS_KEY_SIZE 8832
@@ -662,6 +665,96 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 	} while (!work_restart[c->thr_id].restart);
 }
 
+#ifdef VERUS_PRISTINE
+/* VERUS_KEYPICK=N (2-32; 1 = 12; unset or 0 = off): opt-in, one-lane cores (Cortex-A53 / A55) only.
+ * The L1 data cache of those cores is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
+ * which half of the sets a 4 KB page uses, and with it how often the working key, its pristine copy, the stack and the
+ * tables push each other out: 0.2 to 13 L1 misses per hash, about 10 cycles each, for the same binary (S8 A53, jobs
+ * 0153 / 0154, 2026-12-22). A program cannot see or choose physical pages without root, so at the start each worker
+ * hashes the same nonces with both keys in N separately mapped blocks and on the stack, keeps the fastest place and
+ * frees the rest (about 3 s per worker, once; those hashes are not counted). The hash loops only get other pointers. */
+struct verus_keypick {
+	enum { MAXN = 32, BLOCK = 6 * 4096, PRI = 3 * 4096 + 640, NONCES = 16384, ROUNDS = 6 };   /* PRI: the two keys' third pages hold different sets */
+	int n, state, tries;                 /* state: 0 = to probe, 1 = decided */
+	int at, round, use;                  /* place in use now: 0 = the stack, 1..n = block */
+	unsigned char *block[MAXN + 1], *pad; size_t padlen;
+	uint64_t t0, wall0, best[MAXN + 1];
+	uint32_t max_nonce, Htarg;
+};
+static uint64_t verus_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
+static void verus_keypick_free(struct verus_keypick *k, int keep)
+{
+	for (int i = 1; i <= k->n; i++) if (i != keep && k->block[i]) { munmap(k->block[i], verus_keypick::BLOCK); k->block[i] = NULL; }
+	if (k->pad) { munmap(k->pad, k->padlen); k->pad = NULL; }
+}
+static struct verus_keypick *verus_keypick_get(int thr_id)
+{
+	static int env = -1;
+	if (env < 0) { const char *e = getenv("VERUS_KEYPICK"); int x = e ? atoi(e) : 0; env = x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x)); }
+	if (!env) return NULL;
+	static __thread struct verus_keypick *k = NULL;
+	if (k) return k;
+	k = (struct verus_keypick *)calloc(1, sizeof(*k));
+	if (!k) return NULL;
+	k->n = env; k->padlen = (size_t)env * 6 * 3 * 4096;
+	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
+	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;
+	k->pad = (unsigned char *)mmap(NULL, k->padlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (k->pad == MAP_FAILED) k->pad = NULL;
+	for (int i = 1; i <= env && k->pad; i++) {
+		k->block[i] = (unsigned char *)mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (k->block[i] == MAP_FAILED) { k->block[i] = NULL; verus_keypick_free(k, 0); break; }
+		for (int pg = 0; pg < 6; pg++) {
+			for (int j = rand_r(&seed) >> 7 & 3; j > 0; j--) k->pad[4096 * np++] = 1;
+			k->block[i][4096 * (size_t)pg] = 1;
+		}
+	}
+	if (!k->pad) { k->state = 1; applog(LOG_WARNING, "VERUS_KEYPICK: thread %d: no memory, keys stay on the stack", thr_id); }
+	return k;
+}
+static void verus_keypick_place(struct verus_keypick *k, struct verus_scan_ctx *c, int i, __m128i *stack_key, const __m128i *stack_pri)
+{
+	k->use = i; c->data_key = stack_key; c->pristine = stack_pri;
+	if (!i) return;
+	c->data_key = (__m128i *)k->block[i]; __m128i *pri = (__m128i *)(k->block[i] + verus_keypick::PRI); c->pristine = pri;
+	memcpy(c->data_key, stack_pri, VERUS_KEY_SIZE128 * sizeof(__m128i)); memcpy(pri, stack_pri, VERUS_KEY_SIZE128 * sizeof(__m128i));
+}
+/* before a scan: decided = use the chosen place; otherwise start the probe (it runs inside this one scan call) */
+static void verus_keypick_begin(struct verus_keypick *k, struct verus_scan_ctx *c, __m128i *stack_key, const __m128i *stack_pri)
+{
+	if (k->state) { verus_keypick_place(k, c, k->at, stack_key, stack_pri); return; }
+	k->at = 0; k->round = 0; k->wall0 = verus_ns(CLOCK_MONOTONIC); k->max_nonce = c->max_nonce; k->Htarg = c->Htarg;
+	for (int i = 0; i <= k->n; i++) k->best[i] = ~0ull;
+	c->max_nonce = c->nonce_buf + verus_keypick::NONCES; c->Htarg = 0;   /* the probe repeats nonces: report no shares from it */
+	verus_keypick_place(k, c, 0, stack_key, stack_pri);
+	k->t0 = verus_ns(CLOCK_THREAD_CPUTIME_ID);
+}
+/* after a scan: true = scan again (next probe step, or the real scan once the place is chosen) */
+static bool verus_keypick_next(struct verus_keypick *k, struct verus_scan_ctx *c, __m128i *stack_key, const __m128i *stack_pri)
+{
+	if (k->state) return false;
+	const uint64_t t = verus_ns(CLOCK_THREAD_CPUTIME_ID) - k->t0;
+	if (*c->hashes_done != (unsigned long)c->nonce_buf + verus_keypick::NONCES || c->work->valid_nonces) {
+		/* cut short by a new job: probe again in the next call, not forever */
+		if (++k->tries >= 20) { k->state = 1; k->at = 0; verus_keypick_free(k, 0); applog(LOG_WARNING, "VERUS_KEYPICK: thread %d: probe interrupted too often, keys stay on the stack", c->thr_id); }
+		*c->hashes_done = 1; return false;
+	}
+	if (t < k->best[k->use]) k->best[k->use] = t;
+	int i = k->use + 1; if (i > k->n) { i = 0; k->round++; }
+	gettimeofday(&c->tv_start, NULL);
+	if (k->round < verus_keypick::ROUNDS) { verus_keypick_place(k, c, i, stack_key, stack_pri); k->t0 = verus_ns(CLOCK_THREAD_CPUTIME_ID); return true; }
+	int b = 0, w = 0;
+	for (int j = 1; j <= k->n; j++) { if (k->best[j] < k->best[b]) b = j; if (k->best[j] > k->best[w]) w = j; }
+	const double q = 1.0 / verus_keypick::NONCES;
+	applog(LOG_INFO, "VERUS_KEYPICK: thread %d on cpu %d: keys %s (%d of %d blocks), %.2f ns/hash (stack %.2f, slowest %.2f), probe %.1f s", c->thr_id, sched_getcpu(),
+		b ? "in a block" : "left on the stack", b, k->n, k->best[b] * q, k->best[0] * q, k->best[w] * q, (verus_ns(CLOCK_MONOTONIC) - k->wall0) * 1e-9);
+	k->state = 1; k->at = b; verus_keypick_free(k, b);
+	c->max_nonce = k->max_nonce; c->Htarg = k->Htarg;
+	verus_keypick_place(k, c, b, stack_key, stack_pri);
+	return true;
+}
+#endif
+
 #ifdef VERUS_ALL_VARIANTS
 /* VERUS_SORT=1 (experimental): 32 hashes in flight, rounds grouped by case (verus/verus_sort.h). Hashes still
  * in flight when the scan ends are dropped (at most 32 nonces per call). */
@@ -1024,6 +1117,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
 				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
+			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL unless VERUS_KEYPICK is set */
+			if (kpk) verus_keypick_begin(kpk, &c, data_key, pristine_key);
+one_again:
 			if (v23) {
 				/* VerusHash 2.3: the A53 / A55 defaults have a 2.3 form; other VERUS_SEL1 values run SEL 128 */
 				switch (use1) {
@@ -1036,7 +1132,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 				case 1074005120: verus_scan_lanes<1074005120 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + PACKBUF (SEL bit 30) */   /* testing aid: 263296 + 2.3 round constant in a NEON register (SEL bit 29) */   /* testing aid: 263296 + case 0x18 reciprocal (SEL bit 25) */   /* testing aid: 263296 + AES row table (SEL bit 24) */
 				default:     verus_scan_lanes<128 | VERUS_V23, 1>(&c); break;
 				}
-				goto out;
+				goto one_done;
 			}
 			switch (use1) {
 #ifdef VERUS_ALL_VARIANTS
@@ -1072,6 +1168,8 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 #endif
 			default:  verus_scan_lanes<128, 1>(&c); break;
 			}
+one_done:
+			if (kpk && verus_keypick_next(kpk, &c, data_key, pristine_key)) goto one_again;
 			goto out;
 		}
 	}

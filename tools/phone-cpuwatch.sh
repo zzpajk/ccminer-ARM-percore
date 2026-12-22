@@ -18,6 +18,8 @@
 # temperatures, cooling devices and the cpuset with shell builtins only (no process except one sleep).
 # Both modes take one root snapshot 5 min after the start and one at the end, and report from the difference: CPU
 # time per CPU and per process (this script included), interrupts, and each CPU's mean clock (cpufreq time_in_state).
+# S8: the M2 cores' own sensor is "mngs-thermal" (APOLLO is the A53s'); logs before PR #48 show APOLLO only. The
+# kernel caps the M2 clock from 55 C on mngs-thermal (about 57 C on APOLLO) and releases it at 54 C.
 # WATCH_THERMAL=N (1-60): thermal log for a phone that throttles for no visible reason. Read-only, needs root to see
 # everything. One shell process (builtins + sleep) records every N seconds, from before the miner starts to the end:
 # every thermal zone without a name filter, every active cooling device, the clock limits of each cpufreq policy and the
@@ -117,7 +119,7 @@ freqs() { local o="" c; for c in $C/cpu[0-9]*; do o="$o $(( $(cat $c/cpufreq/sca
 caps() { local o="" c mx sm; for c in $C/cpu[0-9]*; do mx=$(cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null); sm=$(cat $c/cpufreq/scaling_max_freq 2>/dev/null)
 	[ -n "$mx" ] && [ -n "$sm" ] && [ "$sm" -lt "$mx" ] && o="$o ${c##*/}:$((sm/1000))/$((mx/1000))"; done; echo "${o# }"; }
 temps() { local o="" z t v n=0; for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); v=$(cat $z/temp 2>/dev/null)
-	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
+	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*mngs*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
 	[ -n "$v" ] || continue; [ "$v" -gt 1000 ] && v=$((v/1000)); o="$o $t=${v}C"; n=$((n+1)); [ $n -ge 6 ] && break; done; echo "${o# }"; }
 # hottest CPU-type thermal zone in whole degrees C (empty if none readable)
 tmax() { temps | tr ' ' '\n' | sed -n 's/.*=\([0-9-]*\)C$/\1/p' | sort -n | tail -1; }
@@ -166,7 +168,7 @@ snap_report() {
 # --- light sampling: shell builtins only, results in the variables L_*
 L_ZONES=(); L_ZNAMES=()
 lite_init() { local z t; for z in /sys/class/thermal/thermal_zone*; do t=""; read -r t < "$z/type"; [ -n "$t" ] || continue
-	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
+	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*mngs*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
 	L_ZONES+=("$z/temp"); L_ZNAMES+=("$t"); [ ${#L_ZONES[@]} -ge 6 ] && break; done; } 2>/dev/null
 lite_sample() {
 	local c v mx i m x

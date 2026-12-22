@@ -13,6 +13,11 @@
 # Options of the form VERUS_NAME=value (VERUS_SEL, VERUS_SEL1, VERUS_LANES, VERUS_PRE1) are set in the miner's
 # environment instead (variant comparisons with one binary). Option bin=NAME runs ccminer-NAME from the newest
 # bench build (~/verus-runs/work-bench-*/bin/, e.g. bin=baseline = the unmodified miner) instead of ~/ccminer.
+# WATCH_LITE=1: light monitoring. The normal loop starts ~60 short processes (awk, grep, sort, ...) every 10 s, and
+# they compete with the miner for the CPUs. The light loop wakes up once per status-seconds and reads clocks, caps,
+# temperatures, cooling devices and the cpuset with shell builtins only (no process except one sleep).
+# Both modes take one root snapshot 5 min after the start and one at the end, and report from the difference: CPU
+# time per CPU and per process (this script included), interrupts, and each CPU's mean clock (cpufreq time_in_state).
 set -u
 MIN="${1:-120}"; MODE="${2:-widen}"; CAPMHZ=""
 # MODE may carry ",capNNNN": cap the fast cores (all CPUs above the slowest cluster) at NNNN MHz (root)
@@ -25,7 +30,7 @@ case "$CAPMHZ" in *[!0-9]*) echo "bad cap value $CAPMHZ"; exit 2;; esac
 case "$STS" in ''|*[!0-9]*|0) STS=300;; esac
 case "$MIN" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac
 MOPTS=(); WANTBIN=""
-POOL=""; WORKER=""; STUNE=0
+POOL=""; WORKER=""; STUNE=0; LITE=0
 for o in "$@"; do
 	case "$o" in
 		VERUS_SELMAP=*)
@@ -36,6 +41,7 @@ for o in "$@"; do
 			case "${o#*=}" in ''|*[!0-9,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
 		VERUS_X4=*|VERUS_X5=*)   # 0, 1, or 0xMASK (four or five lanes on those CPUs only)
 			case "${o#*=}" in 0|1|0x[0-9a-fA-F]|0x[0-9a-fA-F][0-9a-fA-F]) export "$o";; *) echo "bad value in $o"; exit 2;; esac;;
+		WATCH_LITE=[01]) LITE=${o#*=};;
 		stune) STUNE=1;;   # apply the scheduler settings of github.com/iSonik/S9-Tweak- (root; restored at the end)
 		pool=*) # a real pool session on a local-network stratum, only at the user's explicit request
 			# only a stratum on the local network (private IPv4 address): test phones never mine on a public pool
@@ -114,6 +120,64 @@ cooling() { local o="" d c; for d in /sys/class/thermal/cooling_device*; do c=$(
 	o="$o $(cat $d/type 2>/dev/null):$c/$(cat $d/max_state 2>/dev/null)"; done; echo "${o# }"; }
 screen() { [ -n "$SU" ] || { echo "?"; return; }
 	timeout 10 "$SU" -c "dumpsys power" </dev/null 2>/dev/null | grep -m1 -oE 'mWakefulness=[A-Za-z]+' | cut -d= -f2; }
+# --- CPU time snapshots: who used the CPUs between two moments (root sees all processes; without root only our own)
+SNAP="$HOME/verus-runs/.cpusnap"; rm -f "$SNAP".[12]
+SNAPCMD='echo @uptime; cat /proc/uptime; echo @stat; grep "^cpu[0-9]" /proc/stat; echo @irq; cat /proc/interrupts; for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "@freq ${c##*/}"; cat $c/cpufreq/stats/time_in_state; done; echo @proc; cat /proc/[0-9]*/stat'
+snap() { # 1|2
+	if [ -n "$SU" ]; then timeout 20 "$SU" -c "$SNAPCMD" </dev/null > "$SNAP.$1" 2>/dev/null
+	else sh -c "$SNAPCMD" </dev/null > "$SNAP.$1" 2>/dev/null; fi; }
+snap_report() {
+	[ -s "$SNAP.1" ] && [ -s "$SNAP.2" ] || { echo "$(ts) cpu time report: n/a (needs a run of more than 5 min)"; return; }
+	echo "$(ts) cpu time report, from 5 min after the start to the end (percent of one CPU):"
+	awk -v self=$$ -v hz="$(getconf CLK_TCK 2>/dev/null || echo 100)" -v lite="$LITE" '
+		FNR == 1 { fi++ }
+		/^@/ { sec = $1; cpu = $2; next }
+		sec == "@uptime" { up[fi] = $1; next }
+		sec == "@stat" { if (fi == 2 && !($1 in cs)) { cs[$1] = 1; cn[++nc] = $1 }; for (i = 2; i <= 8; i++) st[fi, $1, i] = $i; next }
+		sec == "@freq" { if ($1 + 0 > 0) { if (fi == 1) f0[cpu, $1] = $2; else { d = $2 - f0[cpu, $1]; ft[cpu] += d; fs[cpu] += d * $1 } } next }
+		sec == "@irq" { if ($1 !~ /:$/) { ncol = NF; next }
+			for (i = 2; i <= ncol + 1 && i <= NF; i++) { if ($i !~ /^[0-9]+$/) break
+				if (fi == 1) q[$1, i] = $i; else { d = $i - q[$1, i]; qt[i] += d; if (i == 2) { q0[$1] = d; qn[$1] = $(ncol + 2) " " $NF } } } next }
+		sec == "@proc" { a = index($0, "("); b = match($0, /\)[^)]*$/); if (!a || !b) next
+			nm = substr($0, a + 1, b - a - 1); n = split(substr($0, b + 2), r, " "); if (n < 20) next
+			k = $1 + 0 SUBSEP r[20]; o = r[12] + r[13]; c = r[14] + r[15]
+			if (fi == 1) { po[k] = o; pc[k] = c } else { dn[++np] = nm; dp[np] = $1 + 0; d1[np] = o - po[k]; d2[np] = c - pc[k] } }
+		END {
+			w = up[2] - up[1]; if (w <= 0) { print "  n/a"; exit }
+			printf "  window %.0f s\n", w
+			for (j = 1; j <= nc; j++) { c = cn[j]; for (i = 2; i <= 8; i++) v[i] = (st[2, c, i] - st[1, c, i]) / hz / w * 100
+				printf "  %s: user %.1f system %.1f irq %.1f softirq %.1f iowait %.1f idle %.1f | interrupts %.0f/s | mean clock %s\n", c, v[2] + v[3], v[4], v[7], v[8], v[6], v[5], qt[substr(c, 4) + 2] / w, (ft[c] > 0 ? sprintf("%.0f MHz", fs[c] / ft[c] / 1000) : "n/a") }
+			for (i = 1; i <= np; i++) if (dp[i] == self) printf "  monitoring (this script + its commands, %s): %.2f%% of one CPU\n", (lite ? "WATCH_LITE" : "normal"), (d1[i] + d2[i]) / hz / w * 100
+			printf "  top processes (own time + time of finished child processes):"
+			for (t = 1; t <= 16; t++) { m = 0; for (i = 1; i <= np; i++) if (!(i in u) && (!m || d1[i] + d2[i] > d1[m] + d2[m])) m = i
+				if (!m || d1[m] + d2[m] <= 0) break; u[m] = 1; printf "%s %s%s %.2f+%.2f", (t > 1 ? "," : ""), dn[m], (dp[m] == self ? " [this script]" : ""), d1[m] / hz / w * 100, d2[m] / hz / w * 100 }
+			printf "\n  top interrupts on cpu0 (per second):"
+			for (t = 1; t <= 6; t++) { m = ""; for (i in q0) if (!(i in uq) && (m == "" || q0[i] > q0[m])) m = i
+				if (m == "" || q0[m] <= 0) break; uq[m] = 1; printf "%s %s %s %.0f", (t > 1 ? "," : ""), m, qn[m], q0[m] / w }
+			printf "\n" }' "$SNAP.1" "$SNAP.2"
+	rm -f "$SNAP".[12]
+}
+# --- light sampling: shell builtins only, results in the variables L_*
+L_ZONES=(); L_ZNAMES=()
+lite_init() { local z t; for z in /sys/class/thermal/thermal_zone*; do t=""; read -r t < "$z/type"; [ -n "$t" ] || continue
+	case "$t" in *[Cc][Pp][Uu]*|*[Bb][Ii][Gg]*|*[Ll][Ii][Tt][Tt][Ll][Ee]*|*[Mm][Ii][Dd]*|*AP*|*ap_*|*soc*|*SOC*|*MNGS*|*[Mm][Oo][Nn][Gg]*|*ATLAS*) ;; *) continue;; esac
+	L_ZONES+=("$z/temp"); L_ZNAMES+=("$t"); [ ${#L_ZONES[@]} -ge 6 ] && break; done; } 2>/dev/null
+lite_sample() {
+	local c v mx i m x
+	L_MHZ=""; L_CAPS=""; L_TEMPS=""; L_TMAX=""; L_COOL=""; L_FG=""; L_AL=""
+	for c in "$C"/cpu[0-9]*; do
+		v=0; read -r v < "$c/cpufreq/scaling_cur_freq"; L_MHZ="$L_MHZ $((v / 1000))"
+		mx=""; v=""; read -r mx < "$c/cpufreq/cpuinfo_max_freq"; read -r v < "$c/cpufreq/scaling_max_freq"
+		[ -n "$mx" ] && [ -n "$v" ] && [ "$v" -lt "$mx" ] && L_CAPS="$L_CAPS ${c##*/}:$((v / 1000))/$((mx / 1000))"
+	done
+	for i in ${L_ZONES[@]+"${!L_ZONES[@]}"}; do v=""; read -r v < "${L_ZONES[$i]}"; [ -n "$v" ] || continue
+		[ "$v" -gt 1000 ] && v=$((v / 1000)); L_TEMPS="$L_TEMPS ${L_ZNAMES[$i]}=${v}C"; { [ -z "$L_TMAX" ] || [ "$v" -gt "$L_TMAX" ]; } && L_TMAX=$v; done
+	for c in /sys/class/thermal/cooling_device*; do v=""; read -r v < "$c/cur_state"; [ -n "$v" ] && [ "$v" -gt 0 ] || continue
+		m=""; x=""; read -r x < "$c/type"; read -r m < "$c/max_state"; L_COOL="$L_COOL $x:$v/$m"; done
+	read -r L_FG < "$F"
+	while read -r i v; do [ "$i" = Cpus_allowed_list: ] && { L_AL=$v; break; }; done < "/proc/$MP/status"
+	L_MHZ=${L_MHZ# }; L_CAPS=${L_CAPS# }; L_TEMPS=${L_TEMPS# }; L_COOL=${L_COOL# }
+} 2>/dev/null
 ORIG=$(cat "$F" 2>/dev/null)
 echo "$(ts) binary $BIN; extra options: ${*:-none}"
 echo "$(ts) binary sha256 $(sha256sum "$BIN" 2>/dev/null | cut -c1-64), mtime $(date -r "$BIN" "+%F %T" 2>/dev/null)"
@@ -169,10 +233,32 @@ if [ "$STUNE" = 1 ]; then
 	echo "$(ts) stune read back: $(timeout 30 "$SU" -c "for kv in $ST_LIST; do f=\${kv%%=*}; [ -e \$f ] && printf '%s ' \$(cat \$f); done" </dev/null 2>/dev/null)"
 fi
 sleep 5
-echo "$(ts) miner pid $MP, $NCPU threads; sampling every 10 s for $MIN min, status every $STS s"
+echo "$(ts) miner pid $MP, $NCPU threads; $([ $LITE = 1 ] && echo "WATCH_LITE: one light sample every $STS s" || echo "sampling every 10 s, status every $STS s") for $MIN min"
 t_start=$(date +%s); psum=0; pcnt=0; sum=0; cnt=0; tsum=0; tcnt=0; tpeak=0; thr=0; stn=0
 end=$(( $(date +%s) + MIN * 60 )); last=""; changes=0; narrow=0; samples=0; nextst=$(( $(date +%s) + STS ))
-while [ "$(date +%s)" -lt "$end" ] && kill -0 "$MP" 2>/dev/null; do
+snapped=0
+if [ $LITE = 1 ]; then
+	lite_init; now=$t_start; tick=$t_start
+	while [ "$now" -lt "$end" ] && kill -0 "$MP" 2>/dev/null; do
+		tick=$((tick + STS)); [ "$tick" -gt "$end" ] && tick=$end
+		[ "$tick" -gt "$now" ] && sleep $((tick - now))
+		printf -v now '%(%s)T' -1; printf -v stamp '%(%F %T)T' -1
+		[ $snapped = 0 ] && [ $((now - t_start)) -ge 300 ] && [ "$now" -lt "$end" ] && { snap 1; snapped=1; }
+		lite_sample; samples=$((samples + 1))
+		[ "$L_AL" != "$ALL" ] && narrow=$((narrow + 1))
+		cur="foreground=$L_FG miner_allowed=$L_AL"
+		[ "$cur" != "$last" ] && { [ -n "$last" ] && changes=$((changes + 1)); echo "$stamp CHANGE $cur"; last=$cur; }
+		if [ $((now - t_start)) -ge 300 ]; then
+			stn=$((stn + 1)); { [ -n "$L_COOL" ] || [ -n "$L_CAPS" ]; } && thr=$((thr + 1))
+			[ -n "$L_TMAX" ] && { tsum=$((tsum + L_TMAX)); tcnt=$((tcnt + 1)); [ "$L_TMAX" -gt "$tpeak" ] && tpeak=$L_TMAX; }
+		fi
+		echo "$stamp status: MHz $L_MHZ | caps ${L_CAPS:-none} | $L_TEMPS | max ${L_TMAX:-?}C | cooling ${L_COOL:-none} | $cur"
+	done
+	# hashrate for the summary lines below: the miner's own Summary totals after the first five
+	read -r sum cnt <<< "$(grep -oE 'Summary: [0-9.]+ [kMG]?H/s' "$LOG" | awk 'NR > 5 { v = $2; if ($3 == "MH/s") v *= 1000; if ($3 == "H/s") v /= 1000; s += v; n++ } END { print s + 0, n + 0 }')"
+fi
+while [ $LITE = 0 ] && [ "$(date +%s)" -lt "$end" ] && kill -0 "$MP" 2>/dev/null; do
+	printf -v now '%(%s)T' -1; [ $snapped = 0 ] && [ $((now - t_start)) -ge 300 ] && { snap 1; snapped=1; }
 	fg=$(cat "$F" 2>/dev/null); al=$(grep -m1 Cpus_allowed_list /proc/$MP/status 2>/dev/null | awk '{print $2}')
 	# CPU each thread last ran on (field 39 of /proc/<pid>/task/<tid>/stat), as a sorted list
 	on=$(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ',' | sed 's/,$//')
@@ -201,6 +287,7 @@ while [ "$(date +%s)" -lt "$end" ] && kill -0 "$MP" 2>/dev/null; do
 	fi
 	sleep 10
 done
+[ $snapped = 1 ] && snap 2
 echo "$(ts) done: $samples samples, $changes changes, miner had fewer than all CPUs in $narrow samples ($(( narrow * 100 / (samples ? samples : 1) ))%)"
 echo "$(ts) average hashrate after the first 5 min: $(awk -v s="$sum" -v k="$cnt" 'BEGIN {if (k > 0) printf "%.1f kH/s over %d status lines", s / k, k; else print "n/a"}')"
 # one machine-readable line for comparisons: average kH/s, idle / average / peak hottest-CPU temperature, kH/s per
@@ -217,5 +304,11 @@ echo "$(ts) miner hashrate lines (first/last):"; grep -E 'Total:|Summary:' "$LOG
 grep -q 'Summary:.*| kH/s T0' "$LOG" && { echo "$(ts) per-thread kH/s (--summary-interval, last 5):"; grep -oE 'Summary: .*' "$LOG" | tail -5; }
 grep -q 'Summary:.*| kH/s T0' "$LOG" && echo "$(ts) per-thread mean kH/s, summaries after the first 5: $(grep -oE 'Summary: .*' "$LOG" | awk 'NR > 5 { n++; for (i = 1; i <= NF; i++) if ($i ~ /^T[0-9]+$/) { s[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } }
 	END { if (!n) { print "n/a"; exit } for (j = 1; j <= m; j++) printf "%s %.1f ", nm[j], s[nm[j]] / n; printf "(%d summaries)", n }')"
+# the same window and the same source in both monitoring modes: use this line to compare runs
+grep -q 'Accounting: ' "$LOG" && echo "$(ts) workers after the first 5 summaries (kH/s, CPU time, kH/s per CPU second): $(grep -oE '(Summary|Accounting): .*' "$LOG" | awk '
+	$1 == "Summary:" { if (++ns > 5) { n++; v = $2; if ($3 == "MH/s") v *= 1000; if ($3 == "H/s") v /= 1000; tot += v; for (i = 4; i < NF; i++) if ($i ~ /^T[0-9]+$/) { h[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } } }
+	$1 == "Accounting:" { if (ns > 5) for (i = 2; i < NF - 1; i++) if ($i ~ /^T[0-9]+$/ && $(i + 1) == "cpu") c[$i] += $(i + 2) }
+	END { if (!n) { print "n/a"; exit } printf "total %.1f |", tot / n; for (j = 1; j <= m; j++) { t = nm[j]; printf " %s %.1f %.2f%% %s |", t, h[t] / n, c[t] / n, (c[t] > 0 ? sprintf("%.1f", h[t] / c[t] * 100) : "n/a") } printf " %d summaries", n }')"
+snap_report
 grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
 echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40

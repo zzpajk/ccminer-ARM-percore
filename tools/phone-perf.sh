@@ -20,6 +20,9 @@
 #            default: compares builds, e.g. bin:verus-control23,bin:verus-pgo23,bin:verus-pgo23,bin:verus-control23;
 #            "bin:NAME:N" runs that build with VERUS_SEL=N
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
+# "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
+# (--summary-interval=1) and only the reports inside the window count. Builds without that report fall back to the
+# mean rate since the start, as before 2026-12-22. Each window also shows the worker's CPU time and runqueue wait.
 # Output per run: hashrate, counters per second and PER HASH (cycles, instructions, branch misses, cache
 # misses), IPC, branch-miss rate; then where the cycles go: by symbol, and the hottest instructions of the
 # ccminer binary with their disassembly (sample addresses can be one instruction late: counter skid).
@@ -176,11 +179,25 @@ trap cleanup EXIT
 rate_hs() { # miner log -> mean H/s of the "Total:" lines after the first two
 	grep -oE 'Total: [0-9.]+ [kMG]?H/s' "$1" | awk 'NR > 2 {v = $2; u = $3; if (u ~ /^k/) v *= 1e3; else if (u ~ /^M/) v *= 1e6; else if (u ~ /^G/) v *= 1e9; s += v; n++} END {if (n) printf "%.0f", s / n; else print 0}'
 }
+nsum() { grep -c 'Accounting: ' "$1"; }   # one-second reports so far
+win_hs() { # miner log, reports before the window, reports at its end -> mean H/s of the reports inside the window
+	grep -oE '(Summary: [0-9.]+ [kMG]?H/s|Accounting: [0-9.]+ s)' "$1" | awk -v a="$2" -v b="$3" '
+		$1 == "Summary:" { v = $2; u = $3; if (u ~ /^k/) v *= 1e3; else if (u ~ /^M/) v *= 1e6; else if (u ~ /^G/) v *= 1e9; next }
+		{ n++; if (n > a + 1 && n <= b) { h += v * $2; t += $2 } } END { printf "%.0f", (t > 0 ? h / t : 0) }'   # report a + 1 began before the window
+}
+worker_tid() { local t r x b=-1 w=""; for t in /proc/$MP/task/*; do r=0; read -r r x < "$t/schedstat"; [ "${r:-0}" -gt "$b" ] && { b=$r; w=${t##*/}; }; done 2>/dev/null; echo "$w"; }
 stat_pass() { # title events
-	local out; out=$(asroot $((SEC + 60)) "$SP stat -e $2 -p $MP --duration $SEC" 2>&1)
-	local hs; hs=$(rate_hs "$LOG")
-	echo "--- $1 (hashrate so far $(awk -v h="$hs" 'BEGIN {printf "%.1f kH/s", h / 1e3}'))"
-	echo "$out" | awk -v hs="$hs" '
+	local out n0 n1 w0 w1 r0=0 q0=0 r1=0 q1=0 x tid; tid=$(worker_tid); n0=$(nsum "$LOG")
+	w0=$(date +%s%N); read -r r0 q0 x 2>/dev/null < "/proc/$MP/task/$tid/schedstat"
+	out=$(asroot $((SEC + 60)) "$SP stat -e $2 -p $MP --duration $SEC" 2>&1)
+	w1=$(date +%s%N); read -r r1 q1 x 2>/dev/null < "/proc/$MP/task/$tid/schedstat"; n1=$(nsum "$LOG")
+	local all hs src=window; all=$(rate_hs "$LOG"); hs=$(win_hs "$LOG" "$n0" "$n1")
+	[ "${hs:-0}" -gt 0 ] || { hs=$all; src="since the start: this build has no per-second report"; }
+	echo "--- $1 (hashrate so far $(awk -v h="$all" 'BEGIN {printf "%.1f kH/s", h / 1e3}'))"
+	awk -v h="$hs" -v s="$src" -v r=$((r1 - r0)) -v q=$((q1 - q0)) -v w=$((w1 - w0)) 'BEGIN {
+		printf "  %s: %.2f kH/s; worker CPU time %.2f%%, waiting for the CPU %.2f%%", s, h / 1e3, 100 * r / w, 100 * q / w
+		if (r > 0) printf ", %.2f kH/s per CPU second", h / 1e3 * w / r; printf "\n" }'
+	echo "$out" | awk -v hs="$hs" -v all="$all" '
 		/Total test time/ { for (i = 1; i <= NF; i++) if ($i + 0 > 0) { dur = $i + 0; break } }
 		{ c = $1; gsub(/,/, "", c) }
 		c ~ /^[0-9]+$/ && $2 ~ /^[A-Za-z]/ { n++; name[n] = $2; cnt[$2] = c + 0 }
@@ -190,6 +207,7 @@ stat_pass() { # title events
 			printf "  %-26s %16s %14s %12s\n", "event", "count", "per second", "per hash"
 			for (i = 1; i <= n; i++) { e = name[i]; printf "  %-26s %16.0f %14.0f %12s\n", e, cnt[e], cnt[e] / dur, (hs > 0 ? sprintf("%.2f", cnt[e] / dur / hs) : "n/a") }
 			if (cnt["cpu-cycles"] > 0 && cnt["instructions"] > 0) printf "  IPC %.2f, effective clock %.0f MHz\n", cnt["instructions"] / cnt["cpu-cycles"], cnt["cpu-cycles"] / dur / 1e6
+			if (cnt["cpu-cycles"] > 0 && all > 0 && all != hs) printf "  cycles/hash with the rate since the start (the method before 2026-12-22): %.2f\n", cnt["cpu-cycles"] / dur / all
 			if (cnt["branch-instructions"] > 0) printf "  branch-miss rate %.2f%% of branches\n", 100 * cnt["branch-misses"] / cnt["branch-instructions"]
 			else if (cnt["branch-loads"] > 0) printf "  branch-miss rate %.2f%% of branches\n", 100 * cnt["branch-load-misses"] / cnt["branch-loads"]
 			if (cnt["L1-dcache-loads"] > 0) printf "  L1d miss rate %.3f%% of loads\n", 100 * cnt["L1-dcache-load-misses"] / cnt["L1-dcache-loads"]
@@ -243,7 +261,7 @@ for cpu in $(echo "$CPUS" | tr ',' ' '); do
 		( unset VERUS_SEL VERUS_LANES VERUS_SEL1 VERUS_PRE1 VERUS_X3 VERUS_SELMAP VERUS_SORT VERUS_BUFOFF
 		  [ -n "$BSEL" ] && export VERUS_SEL="$BSEL"
 		  case "$sel" in default|bin:*) ;; sort) export VERUS_SORT=1;; sort2) export VERUS_SORT=2;; l1) export VERUS_LANES=1;; s[0-9]*) export VERUS_SEL1="${sel#s}";; b[0-9]*) export VERUS_BUFOFF="${sel#b}";; x3*) export VERUS_X3=1 VERUS_SEL="${sel#x3}";; *) export VERUS_SEL="$sel";; esac
-		  exec "$RB" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" ) > "$LOG" 2>&1 < /dev/null &
+		  exec "$RB" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color --summary-interval=1 "$@" ) > "$LOG" 2>&1 < /dev/null &
 		MP=$!
 		sleep 10
 		kill -0 "$MP" 2>/dev/null || { echo "$(ts) miner did not start on cpu$cpu:"; tail -5 "$LOG"; MP=""; continue; }

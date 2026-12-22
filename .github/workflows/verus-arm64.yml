@@ -163,6 +163,14 @@ jobs:
           for v in baseline pristine x2percore x2percorep; do echo "banner $v: $(./out/ccminer-$v --version 2>&1 | grep -o 'Verus variant: .*' | head -1)" | tee -a difftest.txt; done
           ! grep -q FAIL difftest.txt
           [ "$(grep -c 'x2test.*PASS' difftest.txt)" = 138 ]
+          # the RESTORE_UNROLL patches (tools/patches/restore-unroll-N.patch, S8 M2 key restore, a 2.3-only form): same hashes, same restored key
+          for u in 2 4 8; do
+            rm -rf rup; mkdir -p rup/verus; cp verus/verus_x2.h rup/verus/; patch -s -p1 -d rup < tools/patches/restore-unroll-$u.patch
+            clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_TEST_V23 -DVERUS_LANES=2 -DVERUS_SEL_FORCE=1644174720 \
+              -Irup/verus -I. -Iverus tests/verus_x2test.cpp clx2.o hk.o hkp.o -o x2test_ru$u
+            ./x2test_ru$u 200000 | sed "s/x2test/x2test (restore-unroll-$u)/" | tee -a difftest.txt
+          done
+          [ "$(grep -c 'restore-unroll.*PASS' difftest.txt)" = 3 ]
           # 2.3 step forms against the reference step, both key stores forced onto one slot in half the steps
           for b in "" "-DVERUS_V23MASK"; do
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 $b -I. -Iverus tests/verus_v23steptest.cpp hk.o hkp.o -o v23steptest

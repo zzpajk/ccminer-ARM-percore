@@ -1,9 +1,9 @@
 diff --git a/verus/verus_kplace.h b/verus/verus_kplace.h
 new file mode 100644
-index 0000000..3a02b96
+index 0000000..176951b
 --- /dev/null
 +++ b/verus/verus_kplace.h
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,371 @@
 +/* KEYPLACE testing aid (2026-12-22), applied from tools/patches/keyplace.patch; never part of a normal build.
 + * Question: does the physical memory behind the one-lane (Cortex-A53) working key decide how many L1 data misses a
 + * run gets? One process, one worker, the same hashing code; only the key pointer changes, between scan calls:
@@ -14,6 +14,12 @@ index 0000000..3a02b96
 + *      recomputed by verus_full_check from the restored key) and the restored key must be identical in all five
 + *   2. PASSES (default 2) times the mirrored order A B C D E E D C B A: one call to settle, then SEC calls of about
 + *      one second, counted with this thread's own hardware counters around the scan call
++ * WHAT = align (KALIGN, 2026-12-22): the keys stay on the stack, the machine code moves. Region A runs the linked
++ *   functions; every other region runs one copy of the four hot ones (inner clhash, key restore, haraka512_keyed, lane
++ *   loop), written again into the same executable pages before each segment. Only the start offsets differ: B has all four
++ *   at their linked offset mod 64, each later region moves one function (the letters are listed at the start). Segment
++ *   call i hashes the same work in every segment, so regions can be compared directly. The functions are found in the
++ *   ELF symbol table, never by taking their address: that would change what LTO does with them.
 + * tools/phone-perf.sh mode "place" runs it and reads the physical page numbers. */
 +#ifndef VERUS_KPLACE_H
 +#define VERUS_KPLACE_H
@@ -28,12 +34,24 @@ index 0000000..3a02b96
 +#include <sys/ioctl.h>
 +#include <sys/syscall.h>
 +#include <linux/perf_event.h>
++#include <fcntl.h>
++#include <elf.h>
++#include <sys/stat.h>
 +
 +enum { KP_OFF, KP_VERIFY, KP_WARM, KP_SETTLE, KP_TIMED, KP_DONE };
-+enum { KP_NREG = 5, KP_KEYB = 8832, KP_NEV = 7 };
++enum { KP_NREG = 5, KP_KEYB = 8832, KP_NEV = 7, KP_NALIGN = 19, KP_MAXSEC = 30 };
++
++/* KALIGN: the hot functions, where a copy goes in the two-page code block, and what the regions move */
++enum { KA_CL, KA_FIX, KA_HAR, KA_SCAN, KA_NFN, KA_BLOCK = 8192 };
++struct ka_fn { const char *sym, *tag; uint32_t at; uint32_t *src; uint32_t size; };
++struct ka_region { int fn, off; };                   /* off: bytes after the function's 64-byte aligned slot */
++struct verus_scan_ctx;
 +
 +struct verus_kplace {
-+	int what, sec, passes; uint32_t nver;            /* settings */
++	int what, sec, passes, nreg; uint32_t nver;      /* settings; what: 0 key, 1 pristine, 2 align */
++	void (*scan)(struct verus_scan_ctx *);           /* align: the copied lane loop, NULL = the linked one */
++	unsigned char *code; struct ka_region areg[KP_NALIGN];
++	struct { uint32_t data[48]; unsigned char sol[1344]; bool have; } slot[KP_MAXSEC + 1];
 +	unsigned char *block[KP_NREG];                   /* 16 KB each; [0] unused */
 +	int ncall, reg, mode; bool ran;                  /* this call */
 +	__m128i *stack_key, *stack_pri, *key, *pri;
@@ -46,15 +64,18 @@ index 0000000..3a02b96
 +
 +static uint64_t kp_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 +
-+static int kp_open_counters()
++static int kp_open_counters(int what)
 +{
 +	/* the A53 has a cycle counter and six event counters: ARMv8 PMU event numbers */
 +	static const unsigned ev[KP_NEV] = { 0x11, 0x08, 0x03, 0x04, 0x10, 0x17, 0x05 };   /* cycles, instructions, L1D refill,
 +		L1D access, branch mispredict, L2D refill, L1D TLB refill */
++	/* align: L1I refill for L1D access, A53 0xE0 (instruction queue empty without a cache or TLB miss: fetch cannot
++	 * keep up) for L2D refill, A53 0xE4 (integer interlock) for L1D TLB refill */
++	static const unsigned eva[KP_NEV] = { 0x11, 0x08, 0x03, 0x01, 0x10, 0xE0, 0xE4 };
 +	int lead = -1;
 +	for (int i = 0; i < KP_NEV; i++) {
 +		struct perf_event_attr a; memset(&a, 0, sizeof(a)); a.size = sizeof(a);
-+		a.type = i ? PERF_TYPE_RAW : PERF_TYPE_HARDWARE; a.config = i ? ev[i] : PERF_COUNT_HW_CPU_CYCLES;
++		a.type = i ? PERF_TYPE_RAW : PERF_TYPE_HARDWARE; a.config = i ? (what == 2 ? eva[i] : ev[i]) : PERF_COUNT_HW_CPU_CYCLES;
 +		a.disabled = i == 0; a.read_format = PERF_FORMAT_GROUP | PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
 +		const int fd = (int)syscall(__NR_perf_event_open, &a, 0, -1, lead, 0);
 +		if (fd < 0) { applog(LOG_WARNING, "KPLACE counters unavailable (event %d: %s): time only", i, strerror(errno)); if (lead >= 0) close(lead); return -1; }
@@ -68,14 +89,160 @@ index 0000000..3a02b96
 +	applog(LOG_INFO, "KPLACE map %s va=%llx len=%u", name, (unsigned long long)(uintptr_t)p, (unsigned)len);
 +}
 +
-+static void kp_use_region(struct verus_kplace *k, int r)
++static struct ka_fn ka_fns[KA_NFN] = {                  /* slots: never more than two functions on one page offset (2-way L1I) */
++	{ "_Z22verusclhash_port2_2_xNILi1ELi1049728EEvPPvPPKhmPPtS6_PP11__Int64x2_tS9_Pm", "clhash", 0x0040, NULL, 0 },
++	{ "_ZL24verus_fixkey_pristine_b4PKtS0_P11__Int64x2_tPKS1_", "restore", 0x1700, NULL, 0 },
++	{ "haraka512_keyed", "haraka", 0x1b80, NULL, 0 },
++	{ "_ZL16verus_scan_lanesILi1311872ELi1EEvP14verus_scan_ctx", "scan", 0x1040, NULL, 0 } };
++
++static __attribute__((noinline)) void ka_anchor() { __asm__ volatile(""); }   /* a function that is not hot: gives the load address */
++
++/* the four functions from this program's own symbol table */
++static bool ka_find()
 +{
-+	k->reg = r; k->key = k->stack_key; k->pri = k->stack_pri;
-+	if (!r) return;
++	const int fd = open("/proc/self/exe", O_RDONLY); struct stat st; uintptr_t base = 0; bool ok = false;
++	if (fd < 0 || fstat(fd, &st)) return false;
++	const unsigned char *m = (const unsigned char *)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
++	if (m == MAP_FAILED) return false;
++	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)m; const Elf64_Shdr *sh = (const Elf64_Shdr *)(m + eh->e_shoff);
++	for (int i = 0; !memcmp(m, ELFMAG, SELFMAG) && i < eh->e_shnum; i++) if (sh[i].sh_type == SHT_SYMTAB) {
++		const Elf64_Sym *sy = (const Elf64_Sym *)(m + sh[i].sh_offset); const char *str = (const char *)(m + sh[sh[i].sh_link].sh_offset);
++		const size_t n = sh[i].sh_size / sizeof(*sy);
++		for (size_t j = 0; j < n; j++) if (!strcmp(str + sy[j].st_name, "_ZL9ka_anchorv")) base = (uintptr_t)&ka_anchor - sy[j].st_value;
++		if (!base) continue;
++		ok = true;
++		for (int f = 0; f < KA_NFN; f++) {
++			for (size_t j = 0; j < n; j++) if (sy[j].st_size && !strcmp(str + sy[j].st_name, ka_fns[f].sym)) {
++				ka_fns[f].src = (uint32_t *)(base + sy[j].st_value); ka_fns[f].size = (uint32_t)sy[j].st_size; }
++			if (!ka_fns[f].src) { ok = false; applog(LOG_WARNING, "KPLACE align: no symbol for %s", ka_fns[f].tag); }
++		}
++	}
++	munmap((void *)m, st.st_size);
++	return ok;
++}
++
++/* one function to its new address: everything that depends on the instruction's own address is made to reach the same
++ * target. Branches inside the function (and its jump-table base) move with it. false = something it cannot move */
++static bool ka_copy(int f, uint32_t *dst, uint32_t *const *to)
++{
++	const uint32_t *src = ka_fns[f].src; const int n = ka_fns[f].size / 4;
++	for (int i = 0; i < n; i++) {
++		uint32_t w = src[i]; const uintptr_t pc = (uintptr_t)(src + i), npc = (uintptr_t)(dst + i);
++		int64_t imm; uintptr_t t; const char *bad = NULL;
++		const uintptr_t lo = (uintptr_t)src, hi = lo + ka_fns[f].size;
++		if ((w & 0x1f000000) == 0x10000000) {            /* ADR / ADRP */
++			imm = (int64_t)(((uint64_t)(w >> 5 & 0x7ffff) << 2 | (w >> 29 & 3)) << 43) >> 43;
++			if (w >> 31) {
++				t = (pc & ~4095ull) + imm * 4096; imm = ((int64_t)t - (int64_t)(npc & ~4095ull)) / 4096;
++				if (imm < -(1 << 20) || imm >= 1 << 20) bad = "ADRP out of range";
++				w = (w & 0x9f00001f) | (uint32_t)(imm & 3) << 29 | (uint32_t)(imm >> 2 & 0x7ffff) << 5;
++			} else if ((t = pc + imm) < lo || t >= hi) {
++				/* the linker's short form "nop; adr" of "adrp; add": back to the long form */
++				if (!i || src[i - 1] != 0xd503201f) bad = "ADR to other code or data";
++				else {
++					imm = ((int64_t)(t & ~4095ull) - (int64_t)((npc - 4) & ~4095ull)) / 4096;
++					if (imm < -(1 << 20) || imm >= 1 << 20) bad = "ADR out of range";
++					dst[i - 1] = 0x90000000 | (uint32_t)(imm & 3) << 29 | (uint32_t)(imm >> 2 & 0x7ffff) << 5 | (w & 31);
++					w = 0x91000000 | (uint32_t)(t & 4095) << 10 | (w & 31) << 5 | (w & 31);
++				}
++			}
++		} else if ((w & 0x7c000000) == 0x14000000) {     /* B / BL */
++			t = pc + ((int64_t)((uint64_t)w << 38) >> 36);
++			if (t < lo || t >= hi) {
++				for (int g = 0; g < KA_NFN; g++) if (t == (uintptr_t)ka_fns[g].src) t = (uintptr_t)to[g];
++				imm = ((int64_t)t - (int64_t)npc) / 4;
++				if (imm < -(1 << 25) || imm >= 1 << 25) bad = "branch out of range";
++				w = (w & 0xfc000000) | (uint32_t)(imm & 0x3ffffff);
++			}
++		} else if ((w & 0xff000000) == 0x54000000 || (w & 0x7e000000) == 0x34000000) {   /* B.cond, CBZ / CBNZ */
++			t = pc + ((int64_t)((uint64_t)(w >> 5 & 0x7ffff) << 45) >> 43); if (t < lo || t >= hi) bad = "conditional branch out";
++		} else if ((w & 0x7e000000) == 0x36000000) {     /* TBZ / TBNZ */
++			t = pc + ((int64_t)((uint64_t)(w >> 5 & 0x3fff) << 50) >> 48); if (t < lo || t >= hi) bad = "test branch out";
++		} else if ((w & 0x3b000000) == 0x18000000) bad = "literal load";
++		if (bad) { applog(LOG_WARNING, "KPLACE align: %s+%d: %s", ka_fns[f].tag, i * 4, bad); return false; }
++		dst[i] = w;
++	}
++	return true;
++}
++
++/* write the four copies for region r */
++static bool ka_place(struct verus_kplace *k, int r)
++{
++	uint32_t *to[KA_NFN];
++	for (int f = 0; f < KA_NFN; f++) {
++		const int off = k->areg[r].fn == f ? k->areg[r].off : (int)((uintptr_t)ka_fns[f].src & 63);
++		to[f] = (uint32_t *)(k->code + ka_fns[f].at + off);
++		/* never the last 8 bytes of a page: Cortex-A53 erratum 843419 (ADRP there) */
++		const uintptr_t a = (uintptr_t)to[f] & 4095, end = a + ka_fns[f].size;
++		if (end > 4088) { applog(LOG_WARNING, "KPLACE align: %s does not fit its slot", ka_fns[f].tag); return false; }
++		for (int g = 0; g < f; g++) if ((to[f] < to[g] + ka_fns[g].size / 4) && (to[g] < to[f] + ka_fns[f].size / 4)) {
++			applog(LOG_WARNING, "KPLACE align: %s and %s overlap", ka_fns[f].tag, ka_fns[g].tag); return false; }
++	}
++	uint32_t *w = (uint32_t *)k->code; for (int i = 0; i < KA_BLOCK / 4; i++) w[i] = 0xd4200000;   /* BRK between the copies */
++	for (int f = 0; f < KA_NFN; f++) if (!ka_copy(f, to[f], to)) return false;
++#ifdef __aarch64__
++	/* by hand in 32-byte steps: the S8's core types report different cache line sizes */
++	for (int i = 0; i < KA_BLOCK; i += 32) __asm__ volatile("dc cvau, %0" :: "r"(k->code + i) : "memory");
++	__asm__ volatile("dsb ish" ::: "memory");
++	for (int i = 0; i < KA_BLOCK; i += 32) __asm__ volatile("ic ivau, %0" :: "r"(k->code + i) : "memory");
++	__asm__ volatile("dsb ish\n\tisb" ::: "memory");
++#endif
++	k->scan = (void (*)(struct verus_scan_ctx *))to[KA_SCAN];
++	return true;
++}
++
++static bool ka_setup(struct verus_kplace *k)
++{
++	if (!ka_find()) return false;
++	/* within ADRP reach (4 GB) and BL reach (128 MB) of the program: try addresses below and above it */
++	k->code = NULL;
++	for (int i = 1; i < 60 && !k->code; i++) {
++		const uintptr_t want = ((uintptr_t)ka_fns[0].src & ~0xfffffull) + (i & 1 ? 1 : -1) * (int64_t)(i / 2 + 1) * 0x200000;
++		unsigned char *p = (unsigned char *)mmap((void *)want, KA_BLOCK, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if (p == MAP_FAILED) { applog(LOG_WARNING, "KPLACE align: no executable memory (%s)", strerror(errno)); return false; }
++		if (llabs((long long)((intptr_t)p - (intptr_t)ka_fns[0].src)) < 100 << 20) k->code = p; else munmap(p, KA_BLOCK);
++	}
++	if (!k->code) { applog(LOG_WARNING, "KPLACE align: no free address near the program"); return false; }
++	k->nreg = 0; k->areg[k->nreg++] = (struct ka_region){ -1, 0 }; k->areg[k->nreg++] = (struct ka_region){ -1, 0 };   /* A linked, B copy */
++	for (int f = 0; f < KA_NFN; f++) {
++		const int l = (uintptr_t)ka_fns[f].src & 63;
++		applog(LOG_INFO, "KPLACE align fn %s size=%u linked=%llx mod64=%d slot=%llx", ka_fns[f].tag, ka_fns[f].size,
++			(unsigned long long)(uintptr_t)ka_fns[f].src, l, (unsigned long long)(uintptr_t)(k->code + ka_fns[f].at));
++		for (int o = l % 16; o < 64; o += 16) if (o != l) k->areg[k->nreg++] = (struct ka_region){ f, o };
++		if (f == KA_CL) {                                /* clhash also in 4-byte steps, and by whole cache lines */
++			static const int add[5] = { 4, 8, 12, 64, 256 };
++			for (int i = 0; i < 5; i++) k->areg[k->nreg++] = (struct ka_region){ f, l + add[i] };
++		}
++	}
++	for (int r = 0; r < k->nreg; r++) {
++		if (r < 2) applog(LOG_INFO, "KPLACE align reg=%c %s", 'A' + r, r ? "copy" : "linked");
++		else applog(LOG_INFO, "KPLACE align reg=%c %s@%d", 'A' + r, ka_fns[k->areg[r].fn].tag, k->areg[r].off);
++	}
++	return true;
++}
++
++/* align: start of scanhash_verus. The calls of one segment get the work of the same calls of the first segment */
++static void verus_kplace_work(struct work *work)
++{
++	struct verus_kplace *k = kp_state;
++	if (!k || k->what != 2 || k->mode == KP_OFF) return;
++	const int n = k->ncall - 1 - k->nreg, per = k->sec + 1;
++	if (n < 0 || n >= 2 * k->nreg * k->passes * per) return;
++	auto &s = k->slot[n % per];
++	if (!s.have) { memcpy(s.data, work->data, sizeof(s.data)); memcpy(s.sol, work->solution, sizeof(s.sol)); s.have = true; }
++	else { memcpy(work->data, s.data, sizeof(s.data)); memcpy(work->solution, s.sol, sizeof(s.sol)); }
++}
++
++static bool kp_use_region(struct verus_kplace *k, int r)
++{
++	k->reg = r; k->key = k->stack_key; k->pri = k->stack_pri; k->scan = NULL;
++	if (!r) return true;
++	if (k->what == 2) { if (ka_place(k, r)) return true; applog(LOG_WARNING, "KPLACE stopped"); k->mode = KP_OFF; return false; }
 +	__m128i *src = k->what ? k->stack_pri : k->stack_key;
 +	__m128i *dst = (__m128i *)(k->block[r] + ((uintptr_t)src & 4095));
 +	memcpy(dst, k->stack_pri, KP_KEYB);              /* the stack pristine copy is never written after it is made */
 +	if (k->what) k->pri = dst; else k->key = dst;
++	return true;
 +}
 +
 +/* before the scan, once per scanhash_verus call: which region this call uses */
@@ -86,14 +253,20 @@ index 0000000..3a02b96
 +	if (env < 0) {
 +		const char *e = getenv("VERUS_KPLACE"); env = 0;
 +		if (e && sscanf(e, "%15[a-z]:%d:%d:%u", what, &sec, &passes, &nver) >= 2 && sec > 0 && passes > 0 && nver >= 1024
-+			&& (!strcmp(what, "key") || !strcmp(what, "pristine"))) env = 1;
++			&& (!strcmp(what, "key") || !strcmp(what, "pristine") || (!strcmp(what, "align") && sec <= KP_MAXSEC))) env = 1;
 +		else if (e) applog(LOG_WARNING, "VERUS_KPLACE=%s not understood, ignored", e);
 +	}
 +	if (!env) return NULL;
 +	struct verus_kplace *k = kp_state;
 +	if (!k) {
 +		k = kp_state = (struct verus_kplace *)calloc(1, sizeof(*k)); if (!k) return NULL;
-+		k->what = what[0] == 'p'; k->sec = sec; k->passes = passes; k->nver = nver; k->mode = KP_VERIFY; k->fd = kp_open_counters();
++		k->what = what[0] == 'p' ? 1 : what[0] == 'a' ? 2 : 0; k->nreg = KP_NREG; k->sec = sec; k->passes = passes; k->nver = nver; k->mode = KP_VERIFY; k->fd = kp_open_counters(k->what);
++		if (k->what == 2) {
++			applog(LOG_INFO, "KPLACE align, %d s per segment, %d pass(es), %u nonces per region checked first", sec, passes, nver);
++			if (!ka_setup(k)) { applog(LOG_WARNING, "KPLACE stopped"); k->mode = KP_OFF; return NULL; }
++			kp_map("code", k->code, KA_BLOCK); kp_map("key", key, KP_KEYB); kp_map("pristine", pri, KP_KEYB);
++			kp_map("buf", buf, 64); kp_map("fixrand", fr, 64); kp_map("fixrandex", fre, 64);
++		} else {
 +		/* first touch in random steps: a few unrelated pages in between, so that the blocks do not all get the same
 +		 * run of neighbouring physical pages */
 +		unsigned seed = (unsigned)(kp_ns(CLOCK_MONOTONIC) ^ getpid());
@@ -114,21 +287,24 @@ index 0000000..3a02b96
 +		for (int r = 1; r < KP_NREG; r++) { char n[2] = { (char)('A' + r), 0 }; kp_map(n, k->block[r] + ((uintptr_t)moved & 4095), KP_KEYB); }
 +		kp_map(k->what ? "key" : "pristine", k->what ? key : pri, KP_KEYB);
 +		kp_map("buf", buf, 64); kp_map("fixrand", fr, 64); kp_map("fixrandex", fre, 64);
++		}
 +	}
 +	if (k->mode == KP_OFF) return NULL;
 +	k->stack_key = key; k->stack_pri = pri; k->ran = false; *max_nonce = UINT32_MAX;
-+	const int per = k->sec + 1, tot = 10 * k->passes, n = k->ncall++;
++	const int per = k->sec + 1, tot = 2 * k->nreg * k->passes, n = k->ncall++;
 +	int r = 0;
 +	if (n == 0) {
 +		k->mode = KP_VERIFY; k->vhits = 0; k->vdig = 1469598103934665603ull; *max_nonce = k->nver;
 +		memcpy(k->target, target, 32); memset(target, 0xff, 32); target[7] = 0x0fffffff;
-+	} else if (n <= KP_NREG) { k->mode = KP_WARM; r = n - 1; }
-+	else if (n - 1 - KP_NREG < tot * per) {
-+		const int s = (n - 1 - KP_NREG) / per, i = s % 10; r = i < 5 ? i : 9 - i;
-+		k->mode = (n - 1 - KP_NREG) % per ? KP_TIMED : KP_SETTLE;
++	} else if (n <= k->nreg) { k->mode = KP_WARM; r = n - 1; }
++	else if (n - 1 - k->nreg < tot * per) {
++		const int s = (n - 1 - k->nreg) / per, i = s % (2 * k->nreg); r = i < k->nreg ? i : 2 * k->nreg - 1 - i;
++		k->mode = (n - 1 - k->nreg) % per ? KP_TIMED : KP_SETTLE;
 +		if (k->mode == KP_SETTLE) { memset(k->sum, 0, sizeof(k->sum)); k->hashes = k->wall = k->cpu = 0; k->lmin = 1e9; k->lmax = 0; k->mux = false; }
 +	} else k->mode = KP_DONE;
-+	kp_use_region(k, r);
++	k->key = key; k->pri = pri;
++	/* the code or key of this region is written once per segment (at the settle call), not at every call */
++	if (k->what != 2 || k->mode != KP_TIMED) { if (!kp_use_region(k, r)) return NULL; }
 +	return k;
 +}
 +
@@ -164,13 +340,16 @@ index 0000000..3a02b96
 +		for (int i = 0; i < KP_NEV; i++) k->sum[i] += b.v[i];
 +		k->hashes += *hashes_done;
 +		const double l = (double)b.v[2] / (double)*hashes_done; if (l < k->lmin) k->lmin = l; if (l > k->lmax) k->lmax = l;
-+		const int n = k->ncall - 2 - KP_NREG, per = k->sec + 1, s = n / per;
++		const int n = k->ncall - 2 - k->nreg, per = k->sec + 1, s = n / per;
 +		if (n % per == k->sec) {
 +			const double h = (double)k->hashes;
-+			applog(LOG_INFO, "KPLACE seg pass=%d pos=%d reg=%c hashes=%llu cyc=%.2f ins=%.2f l1miss=%.3f l1acc=%.2f brmiss=%.2f l2miss=%.4f dtlb=%.3f l1min=%.3f l1max=%.3f mhz=%.0f cpu=%.2f khs=%.2f khscpu=%.2f%s",
++			if (k->what == 2) applog(LOG_INFO, "KPLACE seg pass=%d pos=%d reg=%c hashes=%llu cyc=%.2f ins=%.2f l1miss=%.3f l1imiss=%.4f brmiss=%.3f iqempty=%.2f intlock=%.2f l1min=%.3f l1max=%.3f mhz=%.0f cpu=%.2f khs=%.2f khscpu=%.2f%s",
++				s / (2 * k->nreg) + 1, s % (2 * k->nreg) + 1, 'A' + k->reg, (unsigned long long)k->hashes, k->sum[0] / h, k->sum[1] / h, k->sum[2] / h, k->sum[3] / h, k->sum[4] / h,
++				k->sum[5] / h, k->sum[6] / h, k->lmin, k->lmax, k->sum[0] * 1e3 / (double)k->cpu, 100.0 * k->cpu / k->wall, h * 1e6 / k->wall, h * 1e6 / k->cpu, k->mux ? " MULTIPLEXED" : "");
++			else applog(LOG_INFO, "KPLACE seg pass=%d pos=%d reg=%c hashes=%llu cyc=%.2f ins=%.2f l1miss=%.3f l1acc=%.2f brmiss=%.2f l2miss=%.4f dtlb=%.3f l1min=%.3f l1max=%.3f mhz=%.0f cpu=%.2f khs=%.2f khscpu=%.2f%s",
 +				s / 10 + 1, s % 10 + 1, 'A' + k->reg, (unsigned long long)k->hashes, k->sum[0] / h, k->sum[1] / h, k->sum[2] / h, k->sum[3] / h, k->sum[4] / h,
 +				k->sum[5] / h, k->sum[6] / h, k->lmin, k->lmax, k->sum[0] * 1e3 / (double)k->cpu, 100.0 * k->cpu / k->wall, h * 1e6 / k->wall, h * 1e6 / k->cpu, k->mux ? " MULTIPLEXED" : "");
-+			if (s + 1 == 10 * k->passes) applog(LOG_INFO, "KPLACE done");
++			if (s + 1 == 2 * k->nreg * k->passes) applog(LOG_INFO, "KPLACE done");
 +		}
 +		return false;
 +	}
@@ -186,8 +365,8 @@ index 0000000..3a02b96
 +		applog(LOG_INFO, "KPLACE check reg=%c nonces=%u hits=%u digest=%016llx key-restored=%s %s", 'A' + k->reg, k->nver, k->vhits,
 +			(unsigned long long)k->vdig, keyok ? "yes" : "NO", ok ? "same" : "DIFFERENT");
 +	}
-+	if (k->reg + 1 < KP_NREG) { kp_use_region(k, k->reg + 1); k->vhits = 0; k->vdig = 1469598103934665603ull; *nonce_buf = 0; return true; }
-+	applog(LOG_INFO, "KPLACE check %s", k->bad ? "FAIL: hashes differ between regions, stopped" : "PASS: identical hashes in all five regions");
++	if (k->reg + 1 < k->nreg) { if (!kp_use_region(k, k->reg + 1)) goto stop; k->vhits = 0; k->vdig = 1469598103934665603ull; *nonce_buf = 0; return true; }
++	applog(LOG_INFO, "KPLACE check %s", k->bad ? "FAIL: hashes differ between regions, stopped" : k->what == 2 ? "PASS: identical hashes in all regions" : "PASS: identical hashes in all five regions");
 +	if (!k->bad) applog(LOG_INFO, "KPLACE ready"); else k->mode = KP_OFF;
 +	memcpy(target, k->target, 32); *hashes_done = 1;
 +	return false;
@@ -197,7 +376,7 @@ index 0000000..3a02b96
 +}
 +#endif
 diff --git a/verus/verusscan.cpp b/verus/verusscan.cpp
-index 845d2ef..b79d743 100644
+index 845d2ef..1a1f6d1 100644
 --- a/verus/verusscan.cpp
 +++ b/verus/verusscan.cpp
 @@ -29,6 +29,7 @@ extern "C"
@@ -208,7 +387,15 @@ index 845d2ef..b79d743 100644
  
  enum
  {
-@@ -813,6 +814,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+@@ -774,6 +775,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+ 	uint8_t  full_data[140 + 3 + 1344] = { 0 };
+ 	uint8_t* sol_data = &full_data[140];
+ 
++	verus_kplace_work(work);
+ 
+ 	memcpy(full_data, pdata, 140);
+ 	memcpy(sol_data, block_41970, 3);
+@@ -813,6 +815,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  	__m128i pristine_key[VERUS_KEY_SIZE128] __attribute__ ((aligned(64)));
  	memcpy(pristine_key, data_key, sizeof(pristine_key));
  #endif
@@ -216,7 +403,7 @@ index 845d2ef..b79d743 100644
  #ifdef VERUS_X2
  	if (verus_addrlog()) {
  		/* logged here, not in the lane code, so the hash loops compile exactly as without the log */
-@@ -853,6 +855,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+@@ -853,6 +856,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  		(pre1 ? verusclhash_port2_3_nojournal_pre : verusclhash_port2_3_nojournal) :
  		(pre1 ? verusclhash_port2_2_nojournal_pre : verusclhash_port2_2_nojournal);
  #endif
@@ -224,7 +411,7 @@ index 845d2ef..b79d743 100644
  #ifdef VERUS_X2
  	int sel = 0;
  	if (verus_lanes_for_this_core(thr_id, &sel) > 1)
-@@ -1024,6 +1027,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
+@@ -1024,11 +1028,12 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
  			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
  			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
  				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
@@ -232,7 +419,13 @@ index 845d2ef..b79d743 100644
  			if (v23) {
  				/* VerusHash 2.3: the A53 / A55 defaults have a 2.3 form; other VERUS_SEL1 values run SEL 128 */
  				switch (use1) {
-@@ -1137,6 +1141,7 @@ next_nonce:
+ 				case 396416: verus_scan_lanes<396416 | VERUS_V23, 1>(&c); break;
+-				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
++				case 263296: if (kp && kp->scan) kp->scan(&c); else verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
+ 				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
+ 				case 17040512: verus_scan_lanes<17040512 | VERUS_V23, 1>(&c); break;
+ 				case 33817728: verus_scan_lanes<33817728 | VERUS_V23, 1>(&c); break;
+@@ -1137,6 +1142,7 @@ next_nonce:
  
  
  out:

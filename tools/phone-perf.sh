@@ -14,6 +14,8 @@
 #            sels = a list of key / pristine: that key moves between the stack (A) and four page-aligned blocks (B-E)
 #            inside one process, order ABCDEEDCBA, "seconds" per segment, passes=N times (default 2). Counters are the
 #            miner's own; this script adds the physical page numbers. Analysis: tools/keyplace-report.py CONSOLE_LOG
+#            sel align (KALIGN): the machine code moves instead: 19 placements of the four hot functions (linked, copied,
+#            then one function at a time at another offset), there and back per pass. Analysis: tools/kalign-report.py
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -145,7 +147,7 @@ if [ "$MODE" = place ]; then
 	for d in /sys/devices/system/cpu/cpu${CPUS%%,*}/cache/index*; do [ -r "$d/size" ] && echo "cache L$(cat "$d/level") $(cat "$d/type"): $(cat "$d/size"), $(cat "$d/ways_of_associativity" 2>/dev/null) ways, line $(cat "$d/coherency_line_size" 2>/dev/null)"; done
 	n=0
 	for cpu in $(echo "$CPUS" | tr ',' ' '); do for sel in $(echo "$SELS" | tr ',' ' '); do
-		case "$sel" in key|pristine) ;; *) echo "place mode: sels must be key or pristine"; exit 2;; esac
+		case "$sel" in key|pristine) NSEG=10;; align) NSEG=38;; *) echo "place mode: sels must be key, pristine or align"; exit 2;; esac
 		n=$((n + 1)); LOG="$HOME/verus-runs/perf-place-miner.log"
 		VERUS_KPLACE="$sel:$SEC:${PLACEN:-2}" "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
 		MP=$!
@@ -154,7 +156,7 @@ if [ "$MODE" = place ]; then
 		grep -oE 'KPLACE .*' "$LOG"
 		if ! grep -q 'KPLACE ready' "$LOG" || grep -q 'counters unavailable' "$LOG"; then echo "PLACE FAILED: the miner did not get ready, or has no counters"; tail -5 "$LOG"; kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; exit 1; fi
 		p0=$(pages start); echo "$p0"
-		for i in $(seq $((${PLACEN:-2} * 10 * (SEC + 1) / 5 + 24))); do sleep 5; kill -0 "$MP" 2>/dev/null || break; grep -q 'KPLACE done' "$LOG" && break; done
+		for i in $(seq $((${PLACEN:-2} * NSEG * (SEC + 1) / 5 + 24))); do sleep 5; kill -0 "$MP" 2>/dev/null || break; grep -q 'KPLACE done' "$LOG" && break; done
 		grep -oE 'KPLACE (seg|done).*' "$LOG"; grep -q 'KPLACE done' "$LOG" || echo "PLACE INCOMPLETE"
 		p1=$(pages end); [ "${p1//PAGES end/PAGES start}" = "$p0" ] && echo "PAGES unchanged at the end" || echo "$p1"
 		grep -E 'disagrees' "$LOG" | head -3

@@ -674,10 +674,14 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
  * hashes the same nonces with both keys in N separately mapped blocks and on the stack, keeps the fastest place and
  * frees the rest (about 3 s per worker, once; those hashes are not counted). The hash loops only get other pointers. */
 struct verus_keypick {
-	enum { MAXN = 32, BLOCK = 6 * 4096, PRI = 3 * 4096 + 640, NONCES = 16384, ROUNDS = 6 };   /* PRI: the two keys' third pages hold different sets */
+	/* a block holds all of the lane's hot data back to back in five pages: key, pristine key, hashed buffer, journals.
+	 * With only the two keys moved, three pages each, clean placements ran ~8 cycles per hash behind clean stack
+	 * placements at the same L1 misses (s8-4e4f34 0072, s8-9b3502 0067), probably from the extra pages (TLB). */
+	enum { KEYB = VERUS_KEY_SIZE128 * 16, PRI = KEYB, BUF = 2 * KEYB, FR = BUF + 64, FRX = FR + 256, PAGES = 5, BLOCK = PAGES * 4096, NONCES = 16384, ROUNDS = 6, MAXN = 32 };
 	int n, state, tries;                 /* state: 0 = to probe, 1 = decided */
 	int at, round, use;                  /* place in use now: 0 = the stack, 1..n = block */
 	unsigned char *block[MAXN + 1], *pad; size_t padlen;
+	uint16_t *stack_fr, *stack_frx; uint8_t *stack_buf;
 	uint64_t t0, wall0, best[MAXN + 1];
 	uint32_t max_nonce, Htarg;
 };
@@ -696,7 +700,7 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 	if (k) return k;
 	k = (struct verus_keypick *)calloc(1, sizeof(*k));
 	if (!k) return NULL;
-	k->n = env; k->padlen = (size_t)env * 6 * 3 * 4096;
+	k->n = env; k->padlen = (size_t)env * verus_keypick::PAGES * 3 * 4096;
 	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
 	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;
 	k->pad = (unsigned char *)mmap(NULL, k->padlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -704,7 +708,7 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 	for (int i = 1; i <= env && k->pad; i++) {
 		k->block[i] = (unsigned char *)mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (k->block[i] == MAP_FAILED) { k->block[i] = NULL; verus_keypick_free(k, 0); break; }
-		for (int pg = 0; pg < 6; pg++) {
+		for (int pg = 0; pg < verus_keypick::PAGES; pg++) {
 			for (int j = rand_r(&seed) >> 7 & 3; j > 0; j--) k->pad[4096 * np++] = 1;
 			k->block[i][4096 * (size_t)pg] = 1;
 		}
@@ -714,14 +718,17 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 }
 static void verus_keypick_place(struct verus_keypick *k, struct verus_scan_ctx *c, int i, __m128i *stack_key, const __m128i *stack_pri)
 {
-	k->use = i; c->data_key = stack_key; c->pristine = stack_pri;
+	k->use = i; c->data_key = stack_key; c->pristine = stack_pri; c->blockhash_half = k->stack_buf; c->fixrand = k->stack_fr; c->fixrandex = k->stack_frx;
 	if (!i) return;
-	c->data_key = (__m128i *)k->block[i]; __m128i *pri = (__m128i *)(k->block[i] + verus_keypick::PRI); c->pristine = pri;
-	memcpy(c->data_key, stack_pri, VERUS_KEY_SIZE128 * sizeof(__m128i)); memcpy(pri, stack_pri, VERUS_KEY_SIZE128 * sizeof(__m128i));
+	unsigned char *b = k->block[i];
+	memcpy(b, stack_pri, verus_keypick::KEYB); memcpy(b + verus_keypick::PRI, stack_pri, verus_keypick::KEYB); memcpy(b + verus_keypick::BUF, k->stack_buf, 64);
+	c->data_key = (__m128i *)b; c->pristine = (const __m128i *)(b + verus_keypick::PRI); c->blockhash_half = b + verus_keypick::BUF;
+	c->fixrand = (uint16_t *)(b + verus_keypick::FR); c->fixrandex = (uint16_t *)(b + verus_keypick::FRX);
 }
 /* before a scan: decided = use the chosen place; otherwise start the probe (it runs inside this one scan call) */
 static void verus_keypick_begin(struct verus_keypick *k, struct verus_scan_ctx *c, __m128i *stack_key, const __m128i *stack_pri)
 {
+	k->stack_buf = c->blockhash_half; k->stack_fr = c->fixrand; k->stack_frx = c->fixrandex;
 	if (k->state) { verus_keypick_place(k, c, k->at, stack_key, stack_pri); return; }
 	k->at = 0; k->round = 0; k->wall0 = verus_ns(CLOCK_MONOTONIC); k->max_nonce = c->max_nonce; k->Htarg = c->Htarg;
 	for (int i = 0; i <= k->n; i++) k->best[i] = ~0ull;

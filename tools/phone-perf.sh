@@ -21,8 +21,9 @@
 #            "bin:NAME:N" runs that build with VERUS_SEL=N
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
 # "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
-# (--summary-interval=1) and only the reports inside the window count. Builds without that report fall back to the
-# mean rate since the start, as before 2026-12-22. Each window also shows the worker's CPU time and runqueue wait.
+# (--summary-interval=1), each window starts right after a report, and the next SECONDS reports count. Builds
+# without that report fall back to the mean rate since the start, as before 2026-12-22. Each window also shows
+# the worker's CPU time and runqueue wait. Check: the same build must show the same instructions per hash.
 # Output per run: hashrate, counters per second and PER HASH (cycles, instructions, branch misses, cache
 # misses), IPC, branch-miss rate; then where the cycles go: by symbol, and the hottest instructions of the
 # ccminer binary with their disassembly (sample addresses can be one instruction late: counter skid).
@@ -180,18 +181,21 @@ rate_hs() { # miner log -> mean H/s of the "Total:" lines after the first two
 	grep -oE 'Total: [0-9.]+ [kMG]?H/s' "$1" | awk 'NR > 2 {v = $2; u = $3; if (u ~ /^k/) v *= 1e3; else if (u ~ /^M/) v *= 1e6; else if (u ~ /^G/) v *= 1e9; s += v; n++} END {if (n) printf "%.0f", s / n; else print 0}'
 }
 nsum() { grep -c 'Accounting: ' "$1"; }   # one-second reports so far
-win_hs() { # miner log, reports before the window, reports at its end -> mean H/s of the reports inside the window
-	grep -oE '(Summary: [0-9.]+ [kMG]?H/s|Accounting: [0-9.]+ s)' "$1" | awk -v a="$2" -v b="$3" '
+next_report() { # wait until the next one-second report, so that a window starts on a report boundary (at most ~2 s)
+	local n i; n=$(nsum "$LOG"); [ "$n" -gt 0 ] || return
+	for i in $(seq 40); do sleep 0.05; [ "$(nsum "$LOG")" -gt "$n" ] && return; done; }
+win_hs() { # miner log, reports before the window, number of reports to use -> their mean H/s
+	grep -oE '(Summary: [0-9.]+ [kMG]?H/s|Accounting: [0-9.]+ s)' "$1" | awk -v a="$2" -v c="$3" '
 		$1 == "Summary:" { v = $2; u = $3; if (u ~ /^k/) v *= 1e3; else if (u ~ /^M/) v *= 1e6; else if (u ~ /^G/) v *= 1e9; next }
-		{ n++; if (n > a + 1 && n <= b) { h += v * $2; t += $2 } } END { printf "%.0f", (t > 0 ? h / t : 0) }'   # report a + 1 began before the window
+		{ n++; if (n > a && n <= a + c) { h += v * $2; t += $2 } } END { printf "%.0f", (t > 0 ? h / t : 0) }'
 }
 worker_tid() { local t r x b=-1 w=""; for t in /proc/$MP/task/*; do r=0; read -r r x < "$t/schedstat"; [ "${r:-0}" -gt "$b" ] && { b=$r; w=${t##*/}; }; done 2>/dev/null; echo "$w"; }
 stat_pass() { # title events
-	local out n0 n1 w0 w1 r0=0 q0=0 r1=0 q1=0 x tid; tid=$(worker_tid); n0=$(nsum "$LOG")
+	local out n0 w0 w1 r0=0 q0=0 r1=0 q1=0 x tid; tid=$(worker_tid); next_report; n0=$(nsum "$LOG")
 	w0=$(date +%s%N); read -r r0 q0 x 2>/dev/null < "/proc/$MP/task/$tid/schedstat"
 	out=$(asroot $((SEC + 60)) "$SP stat -e $2 -p $MP --duration $SEC" 2>&1)
-	w1=$(date +%s%N); read -r r1 q1 x 2>/dev/null < "/proc/$MP/task/$tid/schedstat"; n1=$(nsum "$LOG")
-	local all hs src=window; all=$(rate_hs "$LOG"); hs=$(win_hs "$LOG" "$n0" "$n1")
+	w1=$(date +%s%N); read -r r1 q1 x 2>/dev/null < "/proc/$MP/task/$tid/schedstat"
+	local all hs src=window; all=$(rate_hs "$LOG"); hs=$(win_hs "$LOG" "$n0" "$SEC")
 	[ "${hs:-0}" -gt 0 ] || { hs=$all; src="since the start: this build has no per-second report"; }
 	echo "--- $1 (hashrate so far $(awk -v h="$all" 'BEGIN {printf "%.1f kH/s", h / 1e3}'))"
 	awk -v h="$hs" -v s="$src" -v r=$((r1 - r0)) -v q=$((q1 - q0)) -v w=$((w1 - w0)) 'BEGIN {

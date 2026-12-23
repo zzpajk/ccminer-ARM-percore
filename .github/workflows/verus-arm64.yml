@@ -213,10 +213,12 @@ jobs:
           rm -rf ~/kplace; mkdir ~/kplace; git archive HEAD | tar -x -C ~/kplace
           patch -s -p1 -d ~/kplace < tools/patches/keyplace.patch
           VERUS_WORK=~/kplace-work bash ~/kplace/build-verus.sh --system-clang | tail -3
-          for w in key pristine; do
-            VERUS_V23=1 VERUS_LANES=1 VERUS_SEL1=263296 VERUS_KPLACE=$w:1:1 ~/kplace/ccminer-verus -a verus --benchmark -t 1 --time-limit 40 --no-color > kplace-$w.log 2>&1 || true
+          # align: the same machine code at 19 addresses (KALIGN)
+          for w in key pristine align; do
+            n=10; [ $w = align ] && n=38
+            VERUS_V23=1 VERUS_LANES=1 VERUS_SEL1=263296 VERUS_KPLACE=$w:1:1 ~/kplace/ccminer-verus -a verus --benchmark -t 1 --time-limit $((n * 2 + 20)) --no-color > kplace-$w.log 2>&1 || true
             grep -oE 'KPLACE (check|counters|ready|done).*' kplace-$w.log
-            [ "$(grep -c 'KPLACE seg' kplace-$w.log)" = 10 ]
+            [ "$(grep -c 'KPLACE seg' kplace-$w.log)" = $n ]
             echo "keyplace $w: $(grep -oE 'KPLACE check PASS.*' kplace-$w.log)" | tee -a difftest.txt
             grep -q 'KPLACE check PASS' kplace-$w.log
             ! grep -q 'disagrees' kplace-$w.log

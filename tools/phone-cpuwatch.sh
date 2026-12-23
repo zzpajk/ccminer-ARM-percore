@@ -29,7 +29,15 @@
 set -u
 MIN="${1:-120}"; MODE="${2:-widen}"; CAPMHZ=""
 # MODE may carry ",capNNNN": cap the fast cores (all CPUs above the slowest cluster) at NNNN MHz (root)
-CAPTOP=0
+CAPTOP=0; LOWCAP=""; LOWON=0; LOWOFF=0
+# ",caplowNNNN": cap only the slowest cluster (the S8's A53s) at NNNN MHz. ",caplowNNNN:A:B": A seconds capped, then B
+# seconds at full clock, repeated (an average between two clock steps). A root loop of its own holds this cap and
+# writes the hardware maximum back when the run ends, when this script dies for any reason, or after MIN + 10 min.
+case "$MODE" in *,caplow*) LOWCAP="${MODE##*,caplow}"; MODE="${MODE%%,*}"
+	case "$LOWCAP" in *:*:*) LOWOFF="${LOWCAP##*:}"; LOWON="${LOWCAP%:*}"; LOWON="${LOWON#*:}"; LOWCAP="${LOWCAP%%:*}";; esac
+	case "$LOWCAP$LOWON$LOWOFF" in *[!0-9]*) echo "bad caplow value"; exit 2;; esac
+	[ -n "$LOWCAP" ] && [ -n "$LOWON" ] && [ -n "$LOWOFF" ] && [ "$LOWON" -le 30 ] && [ "$LOWOFF" -le 30 ] || { echo "bad caplow value"; exit 2; };;
+esac
 case "$MODE" in *,captop*) CAPMHZ="${MODE##*,captop}"; MODE="${MODE%%,*}"; CAPTOP=1;; *,capmid*) CAPMHZ="${MODE##*,capmid}"; MODE="${MODE%%,*}"; CAPTOP=2;; *,cap*) CAPMHZ="${MODE##*,cap}"; MODE="${MODE%%,*}";; esac
 # ",capmidNNNN": cap only the middle cluster(s) (e.g. the S20's A76: at full clock it halves the A55s' throughput)
 # ",captopNNNN": cap only the fastest cluster (highest cpuinfo_max_freq), e.g. the S10's Mongoose M4
@@ -257,6 +265,40 @@ if [ -n "$CAPMHZ" ]; then
 	done
 	echo "$(ts) fast cores capped at $((CAPF/1000)) MHz:$CAPPED (read back: $(for c in $CAPPED; do printf '%s ' $(( $(cat $C/$c/cpufreq/scaling_max_freq) / 1000 )); done))"
 fi
+# $1 = pid of this script, $2 = scaling_max_freq, $3 = cap, $4 = maximum, $5 / $6 = seconds capped / full (0 = always
+# capped), $7 = longest run (s), $8 = stop file. The EXIT trap puts the maximum back on every way out.
+LOWLOOP='
+p=$1; f=$2; lo=$3; hi=$4; on=$5; off=$6; mx=$7; stop=$8; s0=$SECONDS
+trap "" HUP; trap "exit" INT TERM; trap "echo $hi > $f" EXIT
+go() { [ ! -e "$stop" ] && [ -d "/proc/$p" ] && [ $((SECONDS - s0)) -lt $mx ]; }
+[ "$on" -gt 0 ] && [ "$off" -gt 0 ] || { on=5; off=0; }
+while go; do
+	echo $lo > $f; sleep $on
+	[ $off -gt 0 ] && { echo $hi > $f; sleep $off; }
+done
+'
+LOWPID=""; LOWSTOP="$HOME/verus-runs/.lowcap.stop"
+lowcap_start() {
+	local c f; [ -n "$SU" ] || { echo "caplow needs root (Android su)"; exit 1; }
+	LOWMAX=$(cat $C/cpu[0-9]*/cpufreq/cpuinfo_max_freq 2>/dev/null | sort -n | head -1); LOWF=""
+	for c in $C/cpu[0-9]*; do [ "$(cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null)" = "$LOWMAX" ] && { LOWF=$c/cpufreq/scaling_max_freq; break; }; done
+	[ -n "$LOWF" ] || { echo "caplow: no slow cluster found"; exit 1; }
+	# the limit must be untouched before the run, so that the maximum is the right value to put back
+	[ "$(cat $LOWF)" = "$LOWMAX" ] || { echo "caplow: the slow cluster is already limited ($(cat $LOWF) of $LOWMAX), nothing changed"; exit 1; }
+	f=$((LOWCAP * 1000))
+	case " $(cat ${LOWF%/*}/scaling_available_frequencies 2>/dev/null) " in *" $f "*) ;; *) echo "caplow: $LOWCAP MHz is not a clock step of this cluster"; exit 1;; esac
+	rm -f "$LOWSTOP"
+	"$SU" -c "set -- $$ $LOWF $f $LOWMAX $LOWON $LOWOFF $((MIN * 60 + 600)) $LOWSTOP; $LOWLOOP" </dev/null >/dev/null 2>&1 &
+	LOWPID=$!; sleep 1
+	echo "$(ts) slow cluster capped at $LOWCAP of $((LOWMAX / 1000)) MHz$([ "$LOWON" -gt 0 ] && [ "$LOWOFF" -gt 0 ] && echo ", $LOWON s capped / $LOWOFF s full") (read back: $(cat $LOWF))"
+	[ "$(cat $LOWF)" = "$f" ] || { echo "caplow: the cap did not take effect"; lowcap_stop; exit 1; }
+}
+lowcap_stop() { # stop the loop, write the maximum once more, and show what the kernel says
+	[ -n "$LOWPID" ] || return 0
+	touch "$LOWSTOP"; wait "$LOWPID" 2>/dev/null; LOWPID=""
+	timeout 15 "$SU" -c "echo $LOWMAX > $LOWF" </dev/null
+	echo "$(ts) slow cluster limit restored: $(cat $LOWF) of $LOWMAX $([ "$(cat $LOWF)" = "$LOWMAX" ] && echo OK || echo "NOT RESTORED")"
+}
 LOG="$HOME/verus-runs/cpuwatch-miner.log"
 [ "$THERM" != 0 ] && { therm_info "before the start"; therm_start; sleep $((THERM + 1)); }
 echo "$(date '+%F %T') variant environment: $(env | grep -E '^VERUS_(SEL|SEL1|LANES|PRE1|X3|SELMAP|SORT|V23)=' | tr '\n' ' ')(empty = built-in defaults)"
@@ -267,13 +309,15 @@ else
 "$BIN" -a verus --benchmark -t "$NCPU" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
 fi
 MP=$!
-cleanup() { kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; [ "$THERM" != 0 ] && touch "$THLOG.stop"
+cleanup() { kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; lowcap_stop; [ "$THERM" != 0 ] && touch "$THLOG.stop"
 	if [ "$MODE" = widen ] && [ -n "$ORIG" ]; then timeout 15 "$SU" -c "echo $ORIG > $F" </dev/null && echo "$(ts) foreground cpuset restored to $ORIG"; fi
 	if [ "$STUNE" = 1 ] && [ -s "$ST_SAVE" ]; then
 		timeout 30 "$SU" -c "while IFS== read f old new; do echo \$old > \$f; done < $ST_SAVE" </dev/null 2>/dev/null; echo "$(ts) stune values restored"; rm -f "$ST_SAVE"; fi
 	for c in $CAPPED; do timeout 15 "$SU" -c "cat $C/$c/cpufreq/cpuinfo_max_freq > $C/$c/cpufreq/scaling_max_freq" </dev/null; done
 	[ -n "$CAPPED" ] && echo "$(ts) clock cap removed:$CAPPED (now $(for c in $CAPPED; do printf '%s ' $(( $(cat $C/$c/cpufreq/scaling_max_freq) / 1000 )); done)MHz)"; }
 trap cleanup EXIT
+# 15 s after the miner start: the VERUS_KEYPICK startup probe times memory blocks and needs a steady clock
+[ -n "$LOWCAP" ] && { sleep 15; lowcap_start; }
 # "stune": the echo lines of github.com/iSonik/S9-Tweak-/Script (schedtune boosts, cpusets, load balance), written
 # as root; the old values are saved and written back at the end. Paths a kernel does not have are skipped.
 ST_SAVE="$HOME/verus-runs/.stune-old"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# phone-usb.sh [snapshot|watch SECONDS] - read-only USB / USB-C role diagnostics for a rooted phone.
+# phone-usb.sh [snapshot|power|watch SECONDS] - read-only USB / USB-C role diagnostics for a rooted phone.
 # snapshot: port role, Samsung cable type, enumerated USB devices (with vendor names), dumpsys usb,
 #           Type-C/CCIC sysfs, network interfaces and the USB-related kernel log.
 # kernel:   kernel version, module support/signing, loaded modules, build props and the full kernel config
@@ -11,6 +11,10 @@
 #           every change, so someone can replug or flip a cable and see what the phone makes of it.
 # reboot:   reboots the phone 90 s after the job ends (so the runner can push the result first). Refuses when the
 #           uptime is under 15 min, so a re-run of the same job after the reboot can't loop.
+# power:    supply health of a phone (S8: "exynos_gpio_irq_chip WARN" in /proc/interrupts = the power chip's low-voltage
+#           warning line): the count per CPU, its rate over 6 x 10 s with the miner's state, the power-related kernel
+#           messages grouped by text with first / last time and count, the last boot's reset reason, and the charger /
+#           battery values. Read-only; it neither starts nor stops a miner.
 # Changes nothing: only reads files, dmesg and dumpsys (through su).
 set -u
 mode="${1:-snapshot}"; secs="${2:-120}"
@@ -45,6 +49,24 @@ if [ "$mode" = kernel ]; then
 	echo "== module dirs"; R 'ls -la /vendor/lib/modules /system/lib/modules /lib/modules /vendor_dlkm/lib/modules 2>&1 | head -30'
 	echo "== modprobe/insmod"; R 'which insmod modprobe; ls -la /proc/sys/kernel/modules_disabled 2>&1; cat /proc/sys/kernel/modules_disabled 2>&1'
 	echo "== full kernel config"; R 'zcat /proc/config.gz'
+	exit 0
+fi
+if [ "$mode" = power ]; then
+	warn() { R 'cat /proc/interrupts' | awk '/WARN|smpl|SMPL|[Oo][Cc][Pp]|[Uu]vlo/ {n = 0; for (i = 2; i <= 9; i++) n += $i; print n, $0}'; }
+	echo "== time: $(date '+%F %T'), up $(cut -d' ' -f1 /proc/uptime 2>/dev/null || R 'cat /proc/uptime') s, load $(R 'cat /proc/loadavg')"
+	echo "== warning interrupts since boot (total first)"; warn | tr -s ' '
+	echo "== rate"; p=$(warn | awk '{s += $1} END {print s + 0}'); t=$(date +%s%N)
+	for i in 1 2 3 4 5 6; do sleep 10; q=$(warn | awk '{s += $1} END {print s + 0}'); u=$(date +%s%N)
+		echo "$(date '+%T') $(( (q - p) * 1000 / ((u - t) / 1000000) ))/s, miner: $(R 'ps -A 2>/dev/null | grep ccminer | head -1' | awk '{print $NF}'), MHz $(R 'for c in 0 4; do cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq; done' | tr '\n' ' ')"; p=$q; t=$u; done
+	echo "== supply values"; R 'for f in /sys/class/power_supply/*/uevent; do echo "-- $f"; cat $f; done; for f in batt_vf_adc batt_inbat_voltage batt_current_ua_now batt_slate_mode batt_charging_source batt_misc_event vbus_value; do [ -r /sys/class/power_supply/battery/$f ] && echo "$f=$(cat /sys/class/power_supply/battery/$f)"; done' | grep -viE 'permission|serial'
+	echo "== reset reason"; R 'cat /proc/reset_reason /proc/store_lastkmsg 2>/dev/null; getprop ro.boot.bootreason; getprop sys.boot.reason; ls -la /proc/last_kmsg /sys/fs/pstore 2>/dev/null'
+	echo "== kernel log range"; R 'dmesg | head -1 | cut -c1-140; dmesg | tail -1 | cut -c1-140; dmesg | wc -l'
+	echo "== power messages by text: count, first, last"
+	R "dmesg | grep -iE 'smpl|warn|uvlo|vsys|v_sys|under.?volt|low.?volt|brown|over.?cur|ocp|s2m|pmic|bcl|vdroop|max779|afc|dvfs|hw.?thrott'" | awk '{ t = $0; ts = "?"; if (match(t, /[0-9]+\.[0-9]+\]/)) { ts = substr(t, RSTART, RLENGTH - 1); t = substr(t, RSTART + RLENGTH) }
+		k = t; gsub(/0x[0-9a-fA-F]+/, "X", k); gsub(/[0-9]+/, "N", k); if (!(k in n)) { o[++m] = k; first[k] = ts; ex[k] = t } n[k]++; last[k] = ts }
+		END { for (i = 1; i <= m && i <= 60; i++) printf "%6d  %s  %s |%s\n", n[o[i]], first[o[i]], last[o[i]], substr(ex[o[i]], 1, 200) }'
+	echo "== last battery-driver lines"; R "dmesg | grep -E 'sec_bat_monitor_work|sec_bat_get_battery_info|sec_bat_|chg' | tail -12" | cut -c1-330
+	echo "== last 25 kernel lines"; R 'dmesg | tail -25' | cut -c1-220
 	exit 0
 fi
 devlist() {

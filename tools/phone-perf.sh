@@ -18,7 +18,8 @@
 #            then one function at a time at another offset), there and back per pass. Analysis: tools/kalign-report.py
 #            Where the phone denies the miner its own counters (S10), the benchmark process runs as root instead.
 #            | geom: L1 data cache of each listed cpu (ways, KB per way, physical or virtual page bits), measured by
-#            tests/l1geom.c as root. "sels" is the fork commit to build it from.
+#            tests/l1geom.c as root. "sels" is the fork commit to build it from. It takes seconds and counts only its
+#            own thread's refills, so it is the one mode that also runs next to a working miner.
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -57,7 +58,7 @@ other_miner() { local p; for p in /proc/[0-9]*; do case "$(cat "$p/comm" 2>/dev/
 # It checks every 60 s for a job under ~/verus-runs/, then stops the miner, writes ~/.verusproxy/miner.paused and
 # starts the miner again after the job. So with a live watchdog, wait for it (up to 180 s) instead of failing.
 VPW=/data/data/com.termux/files/home/.verusproxy
-if op=$(other_miner); then
+if [ "$MODE" != geom ] && op=$(other_miner); then
 	wd=$(cat "$VPW/boot.lock/pid" 2>/dev/null)
 	if [ -n "$wd" ] && kill -0 "$wd" 2>/dev/null; then
 		echo "$(date '+%F %T') ccminer pid $op runs under the verusProxy watchdog (pid $wd): waiting for it to pause the miner"
@@ -65,7 +66,7 @@ if op=$(other_miner); then
 		[ -f "$VPW/miner.paused" ] && echo "$(date '+%F %T') watchdog paused the miner ($VPW/miner.paused); it restarts it after this job"
 	fi
 fi
-if op=$(other_miner); then
+if [ "$MODE" != geom ] && op=$(other_miner); then
 	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
 fi
 WANTBIN=""; for a in "$@"; do case "$a" in bin=*) WANTBIN=${a#bin=};; esac; done

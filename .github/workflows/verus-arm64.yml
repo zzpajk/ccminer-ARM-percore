@@ -220,9 +220,10 @@ jobs:
           patch -s -p1 -d ~/kplace < tools/patches/keyplace.patch
           VERUS_WORK=~/kplace-work bash ~/kplace/build-verus.sh --system-clang | tail -3
           # align: the same machine code at 19 addresses (KALIGN)
-          for w in key pristine align; do
-            n=10; [ $w = align ] && n=38
-            VERUS_V23=1 VERUS_LANES=1 VERUS_SEL1=263296 VERUS_KPLACE=$w:1:1 ~/kplace/ccminer-verus -a verus --benchmark -t 1 --time-limit $((n * 2 + 20)) --no-color > kplace-$w.log 2>&1 || true
+          # lanes: the two-lane M2 code with both keys and the pristine copy in 12 places
+          for w in key pristine align lanes; do
+            n=10; one="VERUS_LANES=1 VERUS_SEL1=263296"; [ $w = align ] && n=38; [ $w = lanes ] && { n=24; one="VERUS_SEL=1644174720"; }
+            env $one VERUS_V23=1 VERUS_KPLACE=$w:1:1 ~/kplace/ccminer-verus -a verus --benchmark -t 1 --time-limit $((n * 2 + 20)) --no-color > kplace-$w.log 2>&1 || true
             grep -oE 'KPLACE (check|counters|ready|done).*' kplace-$w.log
             [ "$(grep -c 'KPLACE seg' kplace-$w.log)" = $n ]
             echo "keyplace $w: $(grep -oE 'KPLACE check PASS.*' kplace-$w.log)" | tee -a difftest.txt

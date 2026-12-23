@@ -16,6 +16,8 @@
 #            miner's own; this script adds the physical page numbers. Analysis: tools/keyplace-report.py CONSOLE_LOG
 #            sel align (KALIGN): the machine code moves instead: 19 placements of the four hot functions (linked, copied,
 #            then one function at a time at another offset), there and back per pass. Analysis: tools/kalign-report.py
+#            sel lanes: the two-lane code (S8 M2, cpus 4-7): both working keys and the pristine copy together in 12 places
+#            (stack, 6 x same page offsets on other pages, 5 x packed), there and back per pass. Analysis: tools/m2place-report.py
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -150,7 +152,7 @@ if [ "$MODE" = place ]; then
 	for d in /sys/devices/system/cpu/cpu${CPUS%%,*}/cache/index*; do [ -r "$d/size" ] && echo "cache L$(cat "$d/level") $(cat "$d/type"): $(cat "$d/size"), $(cat "$d/ways_of_associativity" 2>/dev/null) ways, line $(cat "$d/coherency_line_size" 2>/dev/null)"; done
 	n=0
 	for cpu in $(echo "$CPUS" | tr ',' ' '); do for sel in $(echo "$SELS" | tr ',' ' '); do
-		case "$sel" in key|pristine) NSEG=10;; align) NSEG=38;; *) echo "place mode: sels must be key, pristine or align"; exit 2;; esac
+		case "$sel" in key|pristine) NSEG=10;; align) NSEG=38;; lanes) NSEG=24;; *) echo "place mode: sels must be key, pristine, align or lanes"; exit 2;; esac
 		n=$((n + 1)); LOG="$HOME/verus-runs/perf-place-miner.log"
 		VERUS_KPLACE="$sel:$SEC:${PLACEN:-2}" "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
 		MP=$!

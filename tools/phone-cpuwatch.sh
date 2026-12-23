@@ -244,6 +244,7 @@ echo "$(ts) binary sha256 $(sha256sum "$BIN" 2>/dev/null | cut -c1-64), mtime $(
 T_IDLE=$(tmax)
 echo "$(ts) idle: MHz $(freqs) | caps $(c=$(caps); echo "${c:-none}") | $(temps) | max ${T_IDLE:-?}C | cooling $(c=$(cooling); echo "${c:-none}")"
 echo "$(ts) cpus present $ALL; foreground=$ORIG top-app=$(cat /dev/cpuset/top-app/cpus 2>/dev/null) background=$(cat /dev/cpuset/background/cpus 2>/dev/null); su=${SU:-none}; screen=$(screen)"
+[ -n "$SU" ] && echo "$(ts) clock limits read as root:$(timeout 15 "$SU" -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo " ${p##*/} $(cat $p/scaling_max_freq) of $(cat $p/cpuinfo_max_freq)"; done' </dev/null 2>/dev/null | tr '\n' ';')"
 if [ "$MODE" = widen ]; then
 	[ -n "$SU" ] || { echo "widen needs root (Android su)"; exit 1; }
 	timeout 15 "$SU" -c "echo $ALL > $F" </dev/null && echo "$(ts) foreground cpuset set ONCE to $(cat $F) (no repeat loop)"
@@ -277,27 +278,28 @@ while go; do
 	[ $off -gt 0 ] && { echo $hi > $f; sleep $off; }
 done
 '
+lowcap_read() { timeout 15 "$SU" -c "cat $LOWF" </dev/null 2>/dev/null; }   # as root: the S8 hides scaling_max_freq from apps
 LOWPID=""; LOWSTOP="$HOME/verus-runs/.lowcap.stop"
 lowcap_start() {
-	local c f; [ -n "$SU" ] || { echo "caplow needs root (Android su)"; exit 1; }
+	local c f r; [ -n "$SU" ] || { echo "caplow needs root (Android su)"; exit 1; }
 	LOWMAX=$(cat $C/cpu[0-9]*/cpufreq/cpuinfo_max_freq 2>/dev/null | sort -n | head -1); LOWF=""
 	for c in $C/cpu[0-9]*; do [ "$(cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null)" = "$LOWMAX" ] && { LOWF=$c/cpufreq/scaling_max_freq; break; }; done
 	[ -n "$LOWF" ] || { echo "caplow: no slow cluster found"; exit 1; }
 	# the limit must be untouched before the run, so that the maximum is the right value to put back
-	[ "$(cat $LOWF)" = "$LOWMAX" ] || { echo "caplow: the slow cluster is already limited ($(cat $LOWF) of $LOWMAX), nothing changed"; exit 1; }
+	r=$(lowcap_read); [ "$r" = "$LOWMAX" ] || { echo "caplow: the slow cluster is already limited, or its limit cannot be read (${r:-?} of $LOWMAX), nothing changed"; exit 1; }
 	f=$((LOWCAP * 1000))
-	case " $(cat ${LOWF%/*}/scaling_available_frequencies 2>/dev/null) " in *" $f "*) ;; *) echo "caplow: $LOWCAP MHz is not a clock step of this cluster"; exit 1;; esac
+	case " $(timeout 15 "$SU" -c "cat ${LOWF%/*}/scaling_available_frequencies" </dev/null 2>/dev/null) " in *" $f "*) ;; *) echo "caplow: $LOWCAP MHz is not a clock step of this cluster"; exit 1;; esac
 	rm -f "$LOWSTOP"
 	"$SU" -c "set -- $$ $LOWF $f $LOWMAX $LOWON $LOWOFF $((MIN * 60 + 600)) $LOWSTOP; $LOWLOOP" </dev/null >/dev/null 2>&1 &
-	LOWPID=$!; sleep 1
-	echo "$(ts) slow cluster capped at $LOWCAP of $((LOWMAX / 1000)) MHz$([ "$LOWON" -gt 0 ] && [ "$LOWOFF" -gt 0 ] && echo ", $LOWON s capped / $LOWOFF s full") (read back: $(cat $LOWF))"
-	[ "$(cat $LOWF)" = "$f" ] || { echo "caplow: the cap did not take effect"; lowcap_stop; exit 1; }
+	LOWPID=$!; sleep 1; r=$(lowcap_read)
+	echo "$(ts) slow cluster capped at $LOWCAP of $((LOWMAX / 1000)) MHz$([ "$LOWON" -gt 0 ] && [ "$LOWOFF" -gt 0 ] && echo ", $LOWON s capped / $LOWOFF s full") (read back: ${r:-?})"
+	[ "$r" = "$f" ] || { echo "caplow: the cap did not take effect"; lowcap_stop; exit 1; }
 }
 lowcap_stop() { # stop the loop, write the maximum once more, and show what the kernel says
 	[ -n "$LOWPID" ] || return 0
 	touch "$LOWSTOP"; wait "$LOWPID" 2>/dev/null; LOWPID=""
 	timeout 15 "$SU" -c "echo $LOWMAX > $LOWF" </dev/null
-	echo "$(ts) slow cluster limit restored: $(cat $LOWF) of $LOWMAX $([ "$(cat $LOWF)" = "$LOWMAX" ] && echo OK || echo "NOT RESTORED")"
+	local r; r=$(lowcap_read); echo "$(ts) slow cluster limit restored: ${r:-?} of $LOWMAX $([ "$r" = "$LOWMAX" ] && echo OK || echo "NOT RESTORED")"
 }
 LOG="$HOME/verus-runs/cpuwatch-miner.log"
 [ "$THERM" != 0 ] && { therm_info "before the start"; therm_start; sleep $((THERM + 1)); }

@@ -232,6 +232,15 @@ jobs:
             grep -q 'KPLACE check PASS' kplace-$w.log
             ! grep -q 'disagrees' kplace-$w.log
           done
+      - name: KEYPICK probe log patch (tools/patches/keypick-log.patch, benchmark only)
+        run: |
+          # the startup probe with 12 rounds and every step logged: the scan still finds the reference's nonces and hashes
+          rm -rf kpl; mkdir -p kpl/verus kpl/tests; cp verus/verusscan.cpp kpl/verus/; cp tests/verus_keypicktest.cpp kpl/tests/
+          patch -s -p1 -d kpl < tools/patches/keypick-log.patch
+          clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_AUTO -DVERUS_PERCORE -DVERUS_PRISTINE -DVERUS_TEST_V23 -I. -Iverus \
+            kpl/tests/verus_keypicktest.cpp clprod.o hk.o hkp.o -o keypicklog
+          VERUS_KEYPICK=16 ./keypicklog 300 | sed 's/keypicktest/keypicktest (probe log)/' | tee -a difftest.txt
+          grep -q 'keypicktest (probe log).*PASS' difftest.txt
       - name: Worker accounting (--summary-interval)
         run: |
           # each summary must report every thread's interval rate (no zeros) and an Accounting line with CPU time

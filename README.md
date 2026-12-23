@@ -186,12 +186,13 @@ You can see each thread's choice when the miner starts, for example
 (or `VERUS_SELMAP` per core type) before starting. The normal build only contains the versions above;
 build with `--all-variants` to try the experimental ones.
 
-### Start on small cores
+### Start on the S8's small cores
 
-On the Cortex-A53 (S8 small cores), speed depends on which physical memory pages the hash data lands in, which
-is luck at every start. Each A53 thread therefore tries 12 places for about 3 seconds at the start and keeps
-the fastest (`VERUS_KEYPICK: thread 0 on cpu 0: keys in a block ...` in the log). `VERUS_KEYPICK=0` turns this
-off. Other core types do not use it by default.
+On the Galaxy S8's small cores (Cortex-A53), speed depends on which physical memory pages the hash data lands
+in, which is luck at every start. Each of these threads therefore tries 12 places for about 3 seconds at the
+start and keeps the fastest (`VERUS_KEYPICK: thread 0 on cpu 0: keys in a block ...` in the log). In our tests
+that made the four small cores together about 0.5% faster and removed slow starts. `VERUS_KEYPICK=0` turns it
+off. It is off by default in every other phone; `VERUS_KEYPICK=1` turns it on for Cortex-A53 and A55 cores there.
 
 ### VerusHash 2.3
 

@@ -18,6 +18,11 @@
 #            then one function at a time at another offset), there and back per pass. Analysis: tools/kalign-report.py
 #            sel lanes: the two-lane code (S8 M2, cpus 4-7): both working keys and the pristine copy together in 12 places
 #            (stack, 6 x same page offsets on other pages, 5 x packed), there and back per pass. Analysis: tools/m2place-report.py
+#            | picks: KEYPICK's own startup probe, many times (needs bin=NAME built with tools/patches/keypick-log.patch):
+#            starts=N (default 20) miner starts with a thread on every listed cpu, each start only until all its A53
+#            workers have picked, "seconds" pause in between; sels = kN, taken in turn. The patched miner lists every
+#            step's time for every candidate, so one k16 start answers for 4, 8, 12 and 16 candidates and for 1-6
+#            rounds. No root counters. Analysis: tools/keypick-report.py CONSOLE_LOG
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -42,7 +47,7 @@ set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid|place) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid or place"; exit 2;; esac
+case "$MODE" in stat|record|both|full|ablate|tid|place|picks) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place or picks"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1,bin:verus-pgo23"; exit 2;; esac
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
@@ -138,7 +143,7 @@ fi
 
 # VERUS_* settings go to the environment in every mode (before 2026-11-30 only tid mode did, so stat / record
 # runs given VERUS_V23=1 measured 2.2)
-MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
+MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; starts=[1-9]|starts=[1-9][0-9]|starts=[1-9][0-9][0-9]) STARTS=${a#starts=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
 if [ "$MODE" = place ]; then
 	grep -q VERUS_KPLACE "$BIN" || { echo "$BIN has no VERUS_KPLACE: build it with --side=NAME:COMMIT+keyplace.patch and pass bin=NAME"; exit 1; }
 	MP=""; trap '[ -n "$MP" ] && kill "$MP" 2>/dev/null' EXIT
@@ -169,6 +174,27 @@ if [ "$MODE" = place ]; then
 		kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; sleep 3
 	done; done
 	echo; echo "$(ts) done"; exit 0
+fi
+
+if [ "$MODE" = picks ]; then
+	grep -q 'KEYPROBE' "$BIN" || { echo "$BIN does not log its probe: build it with --side=NAME:COMMIT+keypick-log.patch and pass bin=NAME"; exit 1; }
+	case ",$SELS," in *,k[!0-9]*|*,[!k]*) echo "picks mode: sels must be kN (k4, k8, k16)"; exit 2;; esac
+	W=0; for cpu in $(echo "$CPUS" | tr ',' ' '); do awk -v c="$cpu" '/^processor/{p=$3} /^CPU part/ && p == c && $4 == "0xd03" {f=1} END {exit !f}' /proc/cpuinfo && W=$((W + 1)); done
+	[ $W -gt 0 ] || { echo "picks mode: no Cortex-A53 among cpus $CPUS"; exit 2; }
+	N=$(echo "$CPUS" | tr ',' '\n' | wc -l); export VERUS_PIN="$CPUS"; LIST=($(echo "$SELS" | tr ',' ' ')); LOG="$HOME/verus-runs/perf-picks-miner.log"
+	MP=""; trap '[ -n "$MP" ] && kill "$MP" 2>/dev/null' EXIT
+	for n in $(seq "${STARTS:-20}"); do
+		sel=${LIST[$(((n - 1) % ${#LIST[@]}))]}
+		VERUS_KEYPICK="${sel#k}" "$BIN" -a verus --benchmark -t "$N" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
+		MP=$!
+		for i in $(seq 120); do sleep 0.5; kill -0 "$MP" 2>/dev/null || break; [ "$(grep -cE "KEYPROBE [0-9]+ [0-9]+ ${sel#k}:|keys stay on the stack" "$LOG")" -ge $W ] && break; done
+		kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""
+		echo "START $n $sel $(ts) clocks $(cat $C/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) $(cat $C/cpu4/cpufreq/scaling_cur_freq 2>/dev/null)"
+		grep -oE 'VERUS_KEYPICK: .*|KEYPROBE .*' "$LOG"
+		[ "$(grep -c 'VERUS_KEYPICK: thread .* on cpu' "$LOG")" = $W ] || echo "START $n INCOMPLETE: $(tail -1 "$LOG")"
+		sleep "$SEC"
+	done
+	echo "$(ts) done"; exit 0
 fi
 
 if [ "$MODE" = tid ]; then

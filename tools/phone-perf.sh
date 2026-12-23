@@ -18,6 +18,10 @@
 #            then one function at a time at another offset), there and back per pass. Analysis: tools/kalign-report.py
 #            sel lanes: the two-lane code (S8 M2, cpus 4-7): both working keys and the pristine copy together in 12 places
 #            (stack, 6 x same page offsets on other pages, 5 x packed), there and back per pass. Analysis: tools/m2place-report.py
+#            Where the phone denies the miner its own counters (S10), the benchmark process runs as root instead.
+#            | geom: L1 data cache of each listed cpu (ways, KB per way, physical or virtual page bits), measured by
+#            tests/l1geom.c as root. "sels" is the fork commit to build it from. It takes seconds and counts only its
+#            own thread's refills, so it is the one mode that also runs next to a working miner.
 #   sels     "default" (the miner's own per-core choice) or a list such as default,384,419: one run per value,
 #            the numbers are passed as VERUS_SEL. "l1" forces VERUS_LANES=1 (single-nonce loop).
 #            "sN" (s128, s1152) sets VERUS_SEL1=N: single-nonce cores through the lane code with one lane.
@@ -42,7 +46,7 @@ set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid|place) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid or place"; exit 2;; esac
+case "$MODE" in stat|record|both|full|ablate|tid|place|geom) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place or geom"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1,bin:verus-pgo23"; exit 2;; esac
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
@@ -57,7 +61,7 @@ other_miner() { local p; for p in /proc/[0-9]*; do case "$(cat "$p/comm" 2>/dev/
 # It checks every 60 s for a job under ~/verus-runs/, then stops the miner, writes ~/.verusproxy/miner.paused and
 # starts the miner again after the job. So with a live watchdog, wait for it (up to 180 s) instead of failing.
 VPW=/data/data/com.termux/files/home/.verusproxy
-if op=$(other_miner); then
+if [ "$MODE" != geom ] && op=$(other_miner); then
 	wd=$(cat "$VPW/boot.lock/pid" 2>/dev/null)
 	if [ -n "$wd" ] && kill -0 "$wd" 2>/dev/null; then
 		echo "$(date '+%F %T') ccminer pid $op runs under the verusProxy watchdog (pid $wd): waiting for it to pause the miner"
@@ -65,7 +69,7 @@ if op=$(other_miner); then
 		[ -f "$VPW/miner.paused" ] && echo "$(date '+%F %T') watchdog paused the miner ($VPW/miner.paused); it restarts it after this job"
 	fi
 fi
-if op=$(other_miner); then
+if [ "$MODE" != geom ] && op=$(other_miner); then
 	echo "another ccminer is running (pid $op: $(tr '\0' ' ' < /proc/$op/cmdline | cut -c1-80)); stop it first"; exit 1
 fi
 WANTBIN=""; for a in "$@"; do case "$a" in bin=*) WANTBIN=${a#bin=};; esac; done
@@ -102,6 +106,16 @@ if [ "$CPUS" = auto ]; then
 fi
 echo "$(ts) allowed cpus: $(echo $ALLOWED | tr ' ' ','); measuring cpus $CPUS, VERUS_SEL $SELS, $SEC s per pass, mode $MODE"
 awk '/^processor/{p=$3} /^CPU implementer/{i=$4} /^CPU part/{print "  cpu" p ": " i ":" $4}' /proc/cpuinfo | tr '\n' ' '; echo
+
+if [ "$MODE" = geom ]; then
+	G="$HOME/verus-runs/geom"; rm -rf "$G"; mkdir -p "$G"
+	git -C "$HOME/verus-runs/fork.git" show "$SELS:tests/l1geom.c" > "$G/l1geom.c" || { echo "cannot read tests/l1geom.c of $SELS"; exit 1; }
+	clang -O2 "$G/l1geom.c" -o "$G/l1geom" || { echo "l1geom build failed"; exit 1; }
+	for d in /sys/devices/system/cpu/cpu*/cache/index0; do [ -r "$d/size" ] && echo "sysfs $d: $(cat "$d/size")"; done
+	echo "device tree: $(asroot 10 'for d in /proc/device-tree/cpus/cpu@*; do for f in $d/d-cache-*; do [ -e $f ] && echo $f $(od -An -tx1 $f); done; done' 2>/dev/null | tr '\n' ';')"
+	asroot 300 "$G/l1geom $(echo "$CPUS" | tr ',' ' ')"; rc=$?
+	rm -rf "$G"; echo "$(ts) done"; exit $rc
+fi
 
 if [ "$MODE" = ablate ]; then
 	# Timing experiment, NOT a miner (the "fix" builds hash wrong on purpose and cannot find shares). "sels" is the
@@ -141,7 +155,24 @@ fi
 MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
 if [ "$MODE" = place ]; then
 	grep -q VERUS_KPLACE "$BIN" || { echo "$BIN has no VERUS_KPLACE: build it with --side=NAME:COMMIT+keyplace.patch and pass bin=NAME"; exit 1; }
-	MP=""; trap '[ -n "$MP" ] && kill "$MP" 2>/dev/null' EXIT
+	# MP = the miner, WP = the process of this shell to wait for (the miner itself, or the su that started it: another
+	# user's processes are invisible here, so a root miner is watched through its su and stopped through root)
+	MP=""; WP=""; ROOTRUN=0
+	place_stop() { [ -n "$MP" ] && if [ $ROOTRUN = 1 ]; then asroot 15 "kill $MP"; else kill "$MP"; fi 2>/dev/null; [ -n "$WP" ] && wait "$WP" 2>/dev/null; MP=""; WP=""; }
+	trap place_stop EXIT
+	place_start() { # sel, cpu, miner options: starts it and waits until it is ready or gone
+		local kp="$1:$SEC:${PLACEN:-2}" aff i v; aff=$(printf '0x%x' $((1 << $2))); shift 2
+		if [ $ROOTRUN = 0 ]; then
+			VERUS_KPLACE="$kp" "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$aff" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
+			WP=$!; MP=$WP
+		else   # --time-limit: it ends by itself even if this script is killed hard
+			v=$(env | grep -E '^VERUS_[A-Z0-9]+=[A-Za-z0-9:,=]*$' | grep -v '^VERUS_KPLACE=' | tr '\n' ' ')
+			rm -f "$LOG.pid"
+			"$SU" -c "echo \$\$ > $LOG.pid; exec env $v VERUS_KPLACE=$kp $BIN -a verus --benchmark -t 1 --cpu-affinity $aff --no-color --time-limit $((${PLACEN:-2} * NSEG * (SEC + 1) + 180)) $*" > "$LOG" 2>&1 < /dev/null &
+			WP=$!; for i in $(seq 50); do [ -s "$LOG.pid" ] && break; sleep 0.1; done; MP=$(cat "$LOG.pid" 2>/dev/null)
+		fi
+		for i in $(seq 60); do sleep 1; kill -0 "$WP" 2>/dev/null || break; grep -qE 'KPLACE (ready|.*stopped)' "$LOG" && break; done
+	}
 	pfns() { # address bytes -> physical page number (hex) of every page, "-" = not present
 		local first=$(($1 / 4096)) n v o=""; n=$((($1 + $2 - 1) / 4096 - first + 1))
 		for v in $(asroot 20 "dd if=/proc/$MP/pagemap bs=8 skip=$first count=$n 2>/dev/null" | od -An -v -tx8 -w8); do
@@ -154,19 +185,21 @@ if [ "$MODE" = place ]; then
 	for cpu in $(echo "$CPUS" | tr ',' ' '); do for sel in $(echo "$SELS" | tr ',' ' '); do
 		case "$sel" in key|pristine) NSEG=10;; align) NSEG=38;; lanes) NSEG=24;; *) echo "place mode: sels must be key, pristine, align or lanes"; exit 2;; esac
 		n=$((n + 1)); LOG="$HOME/verus-runs/perf-place-miner.log"
-		VERUS_KPLACE="$sel:$SEC:${PLACEN:-2}" "$BIN" -a verus --benchmark -t 1 --cpu-affinity "$(printf '0x%x' $((1 << cpu)))" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
-		MP=$!
-		for i in $(seq 60); do sleep 1; kill -0 "$MP" 2>/dev/null || break; grep -qE 'KPLACE (ready|.*stopped)' "$LOG" && break; done
+		place_start "$sel" "$cpu" "$@"
+		if [ $ROOTRUN = 0 ] && grep -q 'KPLACE counters unavailable.*denied' "$LOG"; then
+			grep -oE 'KPLACE counters unavailable.*' "$LOG"; echo "running the benchmark process as root instead"
+			place_stop; ROOTRUN=1; place_start "$sel" "$cpu" "$@"
+		fi
 		echo; echo "===== $(ts) process $n: cpu$cpu, $sel, pid $MP"
 		grep -oE 'KPLACE .*' "$LOG"
-		if ! grep -q 'KPLACE ready' "$LOG" || grep -q 'counters unavailable' "$LOG"; then echo "PLACE FAILED: the miner did not get ready, or has no counters"; tail -5 "$LOG"; kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; exit 1; fi
+		if ! grep -q 'KPLACE ready' "$LOG" || grep -q 'counters unavailable' "$LOG"; then echo "PLACE FAILED: the miner did not get ready, or has no counters"; tail -5 "$LOG"; place_stop; exit 1; fi
 		p0=$(pages start); echo "$p0"
-		for i in $(seq $((${PLACEN:-2} * NSEG * (SEC + 1) / 5 + 24))); do sleep 5; kill -0 "$MP" 2>/dev/null || break; grep -q 'KPLACE done' "$LOG" && break; done
+		for i in $(seq $((${PLACEN:-2} * NSEG * (SEC + 1) / 5 + 24))); do sleep 5; kill -0 "$WP" 2>/dev/null || break; grep -q 'KPLACE done' "$LOG" && break; done
 		grep -oE 'KPLACE (seg|done).*' "$LOG"; grep -q 'KPLACE done' "$LOG" || echo "PLACE INCOMPLETE"
 		p1=$(pages end); [ "${p1//PAGES end/PAGES start}" = "$p0" ] && echo "PAGES unchanged at the end" || echo "$p1"
 		grep -E 'disagrees' "$LOG" | head -3
 		echo "clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) MHz"
-		kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; MP=""; sleep 3
+		place_stop; sleep 3
 	done; done
 	echo; echo "$(ts) done"; exit 0
 fi

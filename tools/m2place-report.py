@@ -77,6 +77,17 @@ for cpu in sorted({p['cpu'] for p in procs}):
         se = st.stdev(gain) / len(gain) ** .5 if len(gain) > 1 else float('nan')
         print(f'picking the fastest place on the first half of the visits, scored on the second: {st.mean(gain):+.2f} cycles/hash against the stack ({100 * st.mean(gain) / cy:+.3f}%), standard error {se:.2f}')
         print(f'best place seen (same visits, so biased upwards) {st.mean(best):.2f} cycles faster than the stack, worst place {st.mean(worst):.2f} slower')
+    # thresholds set before the data was read (2026-12-23), on the places with the same page offsets as the stack (A-G):
+    # stop = under 0.15% and under 0.3 L1 misses/hash apart in every process; continue = 0.3% or more, with misses to match
+    print('largest difference between places of one process:')
+    for name, regs in (('same page offsets A-G', 'ABCDEFG'), ('packed H-L', 'HIJKL'), ('all places', 'ABCDEFGHIJKL')):
+        dc, dm = [], []
+        for p in ps:
+            v = [p['mean'][r] for r in regs if r in p['mean']]
+            if len(v) < 2 or not min(x['cyc'] for x in v): continue
+            dc.append(100 * (max(x['cyc'] for x in v) / min(x['cyc'] for x in v) - 1)); dm.append(max(x['l1miss'] for x in v) - min(x['l1miss'] for x in v))
+        if dc: print(f"  {name:<22} cycles {' '.join(f'{x:.3f}%' for x in dc)} | L1 misses {' '.join(f'{x:.2f}' for x in dm)} -> "
+            + ('STOP' if max(dc) < .15 and max(dm) < .3 else 'CONTINUE' if min(dc) >= .3 and min(dm) >= .3 else 'BETWEEN'))
     X = [x[r]['l1miss'] for p in ps for x in (p['mean'],) for r in x]; Y = [x[r]['cyc'] for p in ps for x in (p['mean'],) for r in x]
     c, b = fit(X, Y); print(f'cycles/hash against L1 data misses/hash over places: slope {b:.2f}, r = {c:.3f}, misses {min(X):.2f}-{max(X):.2f}, cycles {min(Y):.1f}-{max(Y):.1f}')
     A = [p['mean']['A']['cyc'] for p in ps]

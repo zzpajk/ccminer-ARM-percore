@@ -186,6 +186,13 @@ You can see each thread's choice when the miner starts, for example
 (or `VERUS_SELMAP` per core type) before starting. The normal build only contains the versions above;
 build with `--all-variants` to try the experimental ones.
 
+### Start on small cores
+
+On the Cortex-A53 (S8 small cores), speed depends on which physical memory pages the hash data lands in, which
+is luck at every start. Each A53 thread therefore tries 12 places for about 3 seconds at the start and keeps
+the fastest (`VERUS_KEYPICK: thread 0 on cpu 0: keys in a block ...` in the log). `VERUS_KEYPICK=0` turns this
+off. Other core types do not use it by default.
+
 ### VerusHash 2.3
 
 VerusHash 2.3 is planned to replace 2.2 with solution version 9. The miner reads the solution version of

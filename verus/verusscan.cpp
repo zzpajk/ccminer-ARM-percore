@@ -666,7 +666,10 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 }
 
 #ifdef VERUS_PRISTINE
-/* VERUS_KEYPICK=N (2-32; 1 = 12; unset or 0 = off): opt-in, one-lane cores (Cortex-A53 / A55) only.
+/* VERUS_KEYPICK=N (2-32 blocks; 1 = 12; 0 = off), one-lane cores (Cortex-A53 / A55) only. Unset: 12 blocks on the
+ * Cortex-A53, off on every other core. Default on the A53 since 2026-12-23: eight-worker 20-minute runs on two S8s
+ * (s8-4e4f34 0075-0082, s8-9b3502 0070-0077), A53 total +0.53% / +0.65%, every run with it ahead of every run
+ * without. The A55 is not measured. A run with VERUS_BUFOFF places its own buffer, so there the default is off.
  * The L1 data cache of those cores is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
  * which half of the sets a 4 KB page uses, and with it how often the working key, its pristine copy, the stack and the
  * tables push each other out: 0.2 to 13 L1 misses per hash, about 10 cycles each, for the same binary (S8 A53, jobs
@@ -693,19 +696,29 @@ static void verus_keypick_free(struct verus_keypick *k, int keep)
 }
 static struct verus_keypick *verus_keypick_get(int thr_id)
 {
-	static int env = -1;
-	if (env < 0) { const char *e = getenv("VERUS_KEYPICK"); int x = e ? atoi(e) : 0; env = x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x)); }
+	static int env = -2;                 /* -1 = not set: the default of the core */
+	if (env == -2) { const char *e = getenv("VERUS_KEYPICK"); int x = e ? atoi(e) : 0;
+		env = (!e || !e[0]) ? (getenv("VERUS_BUFOFF") ? 0 : -1) : (x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x))); }
 	if (!env) return NULL;
 	static __thread struct verus_keypick *k = NULL;
 	if (k) return k;
+	int n = env;
+	if (n < 0) {
+		n = 0;
+#ifdef VERUS_PERCORE
+		const int cpu = sched_getcpu();
+		if (cpu >= 0 && cpu < 1024 && g_impl[cpu] == 0x41 && g_part[cpu] == 0xd03) n = 12;
+#endif
+		if (!n) return NULL;
+	}
 	k = (struct verus_keypick *)calloc(1, sizeof(*k));
 	if (!k) return NULL;
-	k->n = env; k->padlen = (size_t)env * verus_keypick::PAGES * 3 * 4096;
+	k->n = n; k->padlen = (size_t)n * verus_keypick::PAGES * 3 * 4096;
 	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
 	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;
 	k->pad = (unsigned char *)mmap(NULL, k->padlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (k->pad == MAP_FAILED) k->pad = NULL;
-	for (int i = 1; i <= env && k->pad; i++) {
+	for (int i = 1; i <= n && k->pad; i++) {
 		k->block[i] = (unsigned char *)mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (k->block[i] == MAP_FAILED) { k->block[i] = NULL; verus_keypick_free(k, 0); break; }
 		for (int pg = 0; pg < verus_keypick::PAGES; pg++) {
@@ -1124,7 +1137,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
 				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
-			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL unless VERUS_KEYPICK is set */
+			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL = off: the keys stay on the stack */
 			if (kpk) verus_keypick_begin(kpk, &c, data_key, pristine_key);
 one_again:
 			if (v23) {

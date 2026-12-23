@@ -2,7 +2,8 @@
  * on. For random work it must report exactly the first nonce whose independently computed hash (portable code) meets
  * the target, with the same 256-bit hash, before and after a place was chosen. The first calls run with a pending job
  * restart, so the probe is cut short and has to start again. Usage: keypicktest [WORKS] (-DVERUS_TEST_V23: 2.3).
- * Environment VERUS_KEYPICK is taken as it is (default here: 4 blocks; 0 = off, the normal stack placement). */
+ * Environment VERUS_KEYPICK is taken as it is (0 = off, the normal stack placement). Unset, it checks the default of a
+ * core type: KT_PART=d03 (Cortex-A53) must pick, any other part (d05 = Cortex-A55) must not. */
 #include <stdarg.h>
 #include "../verus/verusscan.cpp"
 
@@ -39,8 +40,14 @@ static void reference(uint32_t *out, const unsigned char *half, uint32_t nonce, 
 int main(int argc, char **argv)
 {
 	const int works = argc > 1 ? atoi(argv[1]) : 200; long bad = 0, hashes = 0;
-	setenv("VERUS_LANES", "1", 1); setenv("VERUS_SEL1", "263296", 1); setenv("VERUS_V23", KT_V23 ? "1" : "0", 1); setenv("VERUS_KEYPICK", "4", 0);
-	const bool on = atoi(getenv("VERUS_KEYPICK")) > 0;
+	setenv("VERUS_LANES", "1", 1); setenv("VERUS_SEL1", "263296", 1); setenv("VERUS_V23", KT_V23 ? "1" : "0", 1);
+	const char *e = getenv("VERUS_KEYPICK"), *p = getenv("KT_PART"); const int part = p ? (int)strtol(p, NULL, 16) : 0xd03;
+	const bool on = e ? atoi(e) > 0 : part == 0xd03;
+	char mode[32]; if (e) snprintf(mode, sizeof(mode), "%s", e); else snprintf(mode, sizeof(mode), "unset, part %03x", part);
+	if (!e) {                                     /* this core's own default, as if every CPU were of the given type */
+		int sel; unsetenv("VERUS_SEL1"); verus_lanes_for_this_core(0, &sel);
+		for (int i = 0; i < 1024; i++) { g_impl[i] = 0x41; g_part[i] = (uint16_t)part; }
+	}
 	static struct work w; alignas(64) static __m128i key[VERUS_KEY_SIZE128 + 8]; int found = 0;
 	for (int it = 0; it < works; it++) {
 		memset(&w, 0, sizeof(w));
@@ -64,6 +71,6 @@ int main(int argc, char **argv)
 	}
 	if (g_picked != (on ? 1 : 0)) { bad++; printf("  places chosen: %d\n", g_picked); }
 	if (verus_mismatch || !found) bad++;
-	printf(KT_NAME " VERUS_KEYPICK=%s: %d shares, %ld reference hashes, %ld failures -> %s\n", getenv("VERUS_KEYPICK"), found, hashes, bad, bad ? "FAIL" : "PASS");
+	printf(KT_NAME " VERUS_KEYPICK=%s: %d shares, %ld reference hashes, %ld failures -> %s\n", mode, found, hashes, bad, bad ? "FAIL" : "PASS");
 	return bad ? 1 : 0;
 }

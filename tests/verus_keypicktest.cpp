@@ -3,7 +3,8 @@
  * the target, with the same 256-bit hash, before and after a place was chosen. The first calls run with a pending job
  * restart, so the probe is cut short and has to start again. Usage: keypicktest [WORKS] (-DVERUS_TEST_V23: 2.3).
  * Environment VERUS_KEYPICK is taken as it is (0 = off, the normal stack placement). Unset, it checks the default of a
- * core type: KT_PART=d03 (Cortex-A53) must pick, any other part (d05 = Cortex-A55) must not. pack = one block, no pick.
+ * core type: KT_PART=d03 (Cortex-A53) must pick in a phone with Mongoose M1/M2 big cores (the S8), any other part
+ * (d05 = Cortex-A55) must not, and neither must an A53 next to other big cores (KT_BIG=0). pack = one block, no pick.
  * The probe scans with Htarg = 0, which a hash with a zero top word still passes. Nothing it finds may reach the live
  * work: zero_hash() runs a work whose nonce ZERO_NONCE has such a hash (found by a search over 2^32 hashes) as a share,
  * as a share above the pool target, and with a new job arriving at that very hash. Built with
@@ -105,11 +106,13 @@ int main(int argc, char **argv)
 	const int works = argc > 1 ? atoi(argv[1]) : 200; long bad = 0, hashes = 0;
 	setenv("VERUS_LANES", "1", 1); setenv("VERUS_SEL1", "263296", 1); setenv("VERUS_V23", KT_V23 ? "1" : "0", 1);
 	const char *e = getenv("VERUS_KEYPICK"), *p = getenv("KT_PART"); const int part = p ? (int)strtol(p, NULL, 16) : 0xd03;
-	const bool on = e ? atoi(e) > 0 : part == 0xd03;
-	char mode[32]; if (e) snprintf(mode, sizeof(mode), "%s", e); else snprintf(mode, sizeof(mode), "unset, part %03x", part);
+	const char *b = getenv("KT_BIG"); const bool s8 = !b || strcmp(b, "0") != 0;
+	const bool on = e ? atoi(e) > 0 : part == 0xd03 && s8;
+	char mode[48]; if (e) snprintf(mode, sizeof(mode), "%s", e); else snprintf(mode, sizeof(mode), "unset, part %03x%s", part, s8 ? " with M2" : "");
 	if (!e) {                                     /* this core's own default, as if every CPU were of the given type */
 		int sel; unsetenv("VERUS_SEL1"); verus_lanes_for_this_core(0, &sel);
 		for (int i = 0; i < 1024; i++) { g_impl[i] = 0x41; g_part[i] = (uint16_t)part; }
+		if (s8) { g_impl[1023] = 0x53; g_part[1023] = 0x001; }
 	}
 	static struct work w, before; alignas(64) static __m128i key[VERUS_KEY_SIZE128 + 8]; alignas(16) static unsigned char half[64]; int found = 0;
 	g_key = key; g_half = half;

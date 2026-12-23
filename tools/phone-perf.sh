@@ -23,6 +23,7 @@
 #            "bN" (b0, b16) sets VERUS_BUFOFF=N: the hashed 64-byte buffer at byte N of a 4 KB-aligned heap block
 #            (BUFALIGN testing aid; the miner's own SEL). Miner option VERUS_ADDRLOG=1 prints the buffer addresses.
 #            "kN" (k1, k0) sets VERUS_KEYPICK=N: one-lane keys in the fastest of N blocks (k1 = 12), k0 = off.
+#            Since 2026-12-23 "default" on a Cortex-A53 is k1; use k0 for the normal stack placement.
 #            "bin:NAME" (bin:verus-pgo23) runs ~/ccminer-test/ccminer-NAME (or ~/ccminer/ccminer-NAME) with its own per-core
 #            default: compares builds, e.g. bin:verus-control23,bin:verus-pgo23,bin:verus-pgo23,bin:verus-control23;
 #            "bin:NAME:N" runs that build with VERUS_SEL=N

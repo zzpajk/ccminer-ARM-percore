@@ -669,8 +669,10 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 /* VERUS_KEYPICK=N (2-32 blocks; 1 = 12; 0 = off), one-lane cores (Cortex-A53 / A55) only. Unset: 12 blocks on the
  * Cortex-A53, off on every other core. Default on the A53 since 2026-12-23: eight-worker 20-minute runs on two S8s
  * (s8-4e4f34 0075-0082, s8-9b3502 0070-0077), A53 total +0.53% / +0.65%, every run with it ahead of every run
- * without. The A55 is not measured. A run with VERUS_BUFOFF places its own buffer, so there the default is off.
- * The L1 data cache of those cores is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
+ * without. Off on the A55: its L1 (S10: also 32 KB, 4-way) picks the set by a VIRTUAL page-number bit, so physical
+ * pages do not matter there (tests/l1geom.c; S10, 16 starts: 0.32-0.33 misses per hash with and without, speed +0.07%;
+ * 2026-12-23, S20 not tested). A run with VERUS_BUFOFF places its own buffer, so there the default is off.
+ * The A53's L1 data cache is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
  * which half of the sets a 4 KB page uses, and with it how often the working key, its pristine copy, the stack and the
  * tables push each other out: 0.2 to 13 L1 misses per hash, about 10 cycles each, for the same binary (S8 A53, jobs
  * 0153 / 0154, 2026-12-22). A program cannot see or choose physical pages without root, so at the start each worker

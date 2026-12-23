@@ -678,7 +678,9 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
  * frees the rest (about 3 s per worker, once; those hashes are not counted). The hash loops only get other pointers.
  * The probe never touches the live work: it runs on a scratch struct work, so nothing it finds can be submitted. Its
  * Htarg of 0 still lets a hash with a zero top word through (the loop compares with <=, one nonce in 2^32); such a hit
- * is dropped and the step goes on after it. The real scan starts again at the first nonce and reports it once. */
+ * is dropped and the step goes on after it. The real scan starts again at the first nonce and reports it once.
+ * VERUS_KEYPICK=pack (testing aid): the same five-page layout in ONE block, taken as the system hands it out, without
+ * a probe. Tells the gain of packing apart from the gain of picking. */
 #ifndef VERUS_KEYPICK_HTARG
 #define VERUS_KEYPICK_HTARG 0            /* tests/verus_keypicktest.cpp raises it to make hits in the probe common */
 #endif
@@ -704,13 +706,15 @@ static void verus_keypick_free(struct verus_keypick *k, int keep)
 }
 static struct verus_keypick *verus_keypick_get(int thr_id)
 {
-	static int env = -2;                 /* -1 = not set: the default of the core */
+	enum { PACK = -3 };
+	static int env = -2;                 /* -1 = not set: the default of the core; PACK = one block, no probe */
 	if (env == -2) { const char *e = getenv("VERUS_KEYPICK"); int x = e ? atoi(e) : 0;
-		env = (!e || !e[0]) ? (getenv("VERUS_BUFOFF") ? 0 : -1) : (x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x))); }
+		env = (!e || !e[0]) ? (getenv("VERUS_BUFOFF") ? 0 : -1) : !strcmp(e, "pack") ? (int)PACK : (x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x))); }
 	if (!env) return NULL;
 	static __thread struct verus_keypick *k = NULL;
 	if (k) return k;
 	int n = env;
+	if (n == PACK) n = 1;
 	if (n < 0) {
 		n = 0;
 #ifdef VERUS_PERCORE
@@ -721,6 +725,13 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 	}
 	k = (struct verus_keypick *)calloc(1, sizeof(*k));
 	if (!k) return NULL;
+	if (env == PACK) {
+		void *b = mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		k->n = 1; k->state = 1;
+		if (b != MAP_FAILED) { k->block[1] = (unsigned char *)b; k->at = 1; }
+		applog(k->at ? LOG_INFO : LOG_WARNING, "VERUS_KEYPICK: thread %d: %s", thr_id, k->at ? "one packed block, no picking" : "no memory, keys stay on the stack");
+		return k;
+	}
 	k->n = n; k->padlen = (size_t)n * verus_keypick::PAGES * 3 * 4096;
 	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
 	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;

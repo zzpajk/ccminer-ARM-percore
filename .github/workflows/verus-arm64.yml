@@ -154,11 +154,12 @@ jobs:
           done
           [ "$(grep -c 'fullcheckboundary.*PASS' difftest.txt)" = 6 ]
           # VERUS_KEYPICK (startup block picking for the one-lane keys): the miner's own scan finds the same first nonces
-          # and hashes as the portable reference, off and with 4 / 12 blocks, also when a new job interrupts the probe
+          # and hashes as the portable reference, off, with 4 / 12 blocks (also when a new job interrupts the probe) and with
+          # one block taken as it comes (pack)
           for t in 22:"" 23:-DVERUS_TEST_V23; do
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 $PD ${t#*:} -I. -Iverus \
               tests/verus_keypicktest.cpp clprod.o hk.o hkp.o -o keypick_${t%%:*}
-            for k in 0 1 4; do VERUS_KEYPICK=$k ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
+            for k in 0 1 4 pack; do VERUS_KEYPICK=$k ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
             # unset: on for the Cortex-A53, off for the A55
             for c in d03 d05; do KT_PART=$c ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
             # every hash of the probe is a hit: still nothing from the probe reaches the live work
@@ -166,7 +167,7 @@ jobs:
               tests/verus_keypicktest.cpp clprod.o hk.o hkp.o -o keypickhit_${t%%:*}
             VERUS_KEYPICK=4 ./keypickhit_${t%%:*} 50 | sed 's/keypicktest/keypicktest (all hits)/' | tee -a difftest.txt
           done
-          [ "$(grep -c 'keypicktest.*PASS' difftest.txt)" = 12 ]
+          [ "$(grep -c 'keypicktest.*PASS' difftest.txt)" = 14 ]
           # the lane code in 2.3 (SEL bit 20) against the single-nonce 2.3 loop: every value with a 2.3 form
           for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:570432896 2:1644174720 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:537134208 1:1074005120 1:396416 1:128; do
             n=${v%%:*}; f=${v#*:}

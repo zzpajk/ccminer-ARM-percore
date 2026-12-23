@@ -16,6 +16,7 @@
 # WATCH_LITE=1: light monitoring. The normal loop starts ~60 short processes (awk, grep, sort, ...) every 10 s, and
 # they compete with the miner for the CPUs. The light loop wakes up once per status-seconds and reads clocks, caps,
 # temperatures, cooling devices and the cpuset with shell builtins only (no process except one sleep).
+# Its status lines also show the miner's memory (VmRSS) and thread count.
 # Both modes take one root snapshot 5 min after the start and one at the end, and report from the difference: CPU
 # time per CPU and per process (this script included), interrupts, and each CPU's mean clock (cpufreq time_in_state).
 # S8: the M2 cores' own sensor is "mngs-thermal" (APOLLO is the A53s'); logs before PR #48 show APOLLO only. The
@@ -172,7 +173,7 @@ lite_init() { local z t; for z in /sys/class/thermal/thermal_zone*; do t=""; rea
 	L_ZONES+=("$z/temp"); L_ZNAMES+=("$t"); [ ${#L_ZONES[@]} -ge 6 ] && break; done; } 2>/dev/null
 lite_sample() {
 	local c v mx i m x
-	L_MHZ=""; L_CAPS=""; L_TEMPS=""; L_TMAX=""; L_COOL=""; L_FG=""; L_AL=""
+	L_MHZ=""; L_CAPS=""; L_TEMPS=""; L_TMAX=""; L_COOL=""; L_FG=""; L_AL=""; L_RSS=""; L_THR=""
 	for c in "$C"/cpu[0-9]*; do
 		v=0; read -r v < "$c/cpufreq/scaling_cur_freq"; L_MHZ="$L_MHZ $((v / 1000))"
 		mx=""; v=""; read -r mx < "$c/cpufreq/cpuinfo_max_freq"; read -r v < "$c/cpufreq/scaling_max_freq"
@@ -183,7 +184,7 @@ lite_sample() {
 	for c in /sys/class/thermal/cooling_device*; do v=""; read -r v < "$c/cur_state"; [ -n "$v" ] && [ "$v" -gt 0 ] || continue
 		m=""; x=""; read -r x < "$c/type"; read -r m < "$c/max_state"; L_COOL="$L_COOL $x:$v/$m"; done
 	read -r L_FG < "$F"
-	while read -r i v; do [ "$i" = Cpus_allowed_list: ] && { L_AL=$v; break; }; done < "/proc/$MP/status"
+	while read -r i v; do case "$i" in VmRSS:) L_RSS=${v%% *};; Threads:) L_THR=$v;; Cpus_allowed_list:) L_AL=$v; break;; esac; done < "/proc/$MP/status"
 	L_MHZ=${L_MHZ# }; L_CAPS=${L_CAPS# }; L_TEMPS=${L_TEMPS# }; L_COOL=${L_COOL# }
 } 2>/dev/null
 # --- WATCH_THERMAL: both parts run in Android's sh as root (or our own sh without root) and only read
@@ -303,7 +304,7 @@ if [ $LITE = 1 ]; then
 			stn=$((stn + 1)); { [ -n "$L_COOL" ] || [ -n "$L_CAPS" ]; } && thr=$((thr + 1))
 			[ -n "$L_TMAX" ] && { tsum=$((tsum + L_TMAX)); tcnt=$((tcnt + 1)); [ "$L_TMAX" -gt "$tpeak" ] && tpeak=$L_TMAX; }
 		fi
-		echo "$stamp status: MHz $L_MHZ | caps ${L_CAPS:-none} | $L_TEMPS | max ${L_TMAX:-?}C | cooling ${L_COOL:-none} | $cur"
+		echo "$stamp status: MHz $L_MHZ | caps ${L_CAPS:-none} | $L_TEMPS | max ${L_TMAX:-?}C | cooling ${L_COOL:-none} | $cur | miner rss ${L_RSS:-?} kB, ${L_THR:-?} threads"
 	done
 	# hashrate for the summary lines below: the miner's own Summary totals after the first five
 	read -r sum cnt <<< "$(grep -oE 'Summary: [0-9.]+ [kMG]?H/s' "$LOG" | awk 'NR > 5 { v = $2; if ($3 == "MH/s") v *= 1000; if ($3 == "H/s") v /= 1000; s += v; n++ } END { print s + 0, n + 0 }')"
@@ -339,6 +340,7 @@ while [ $LITE = 0 ] && [ "$(date +%s)" -lt "$end" ] && kill -0 "$MP" 2>/dev/null
 	sleep 10
 done
 [ $snapped = 1 ] && snap 2
+kill -0 "$MP" 2>/dev/null && ALIVE="still running (same process)" || ALIVE="ENDED BEFORE THE TIME WAS UP"
 echo "$(ts) done: $samples samples, $changes changes, miner had fewer than all CPUs in $narrow samples ($(( narrow * 100 / (samples ? samples : 1) ))%)"
 echo "$(ts) average hashrate after the first 5 min: $(awk -v s="$sum" -v k="$cnt" 'BEGIN {if (k > 0) printf "%.1f kH/s over %d status lines", s / k, k; else print "n/a"}')"
 # one machine-readable line for comparisons: average kH/s, idle / average / peak hottest-CPU temperature, kH/s per
@@ -350,7 +352,16 @@ echo "$(ts) power: $(awk -v s="$sum" -v k="$cnt" -v p="$psum" -v n="$pcnt" 'BEGI
 	printf "battery_w=%.2f khs_per_w=%s (battery current only: ~0 while a charger feeds the phone directly)", w, (w > 0.3 ? sprintf("%.0f", h / w) : "n/a") }')"
 [ -n "$POOL" ] && { echo "$(ts) pool: $(grep -cE 'accepted: ' "$LOG") accepted-lines, last: $(grep -E 'accepted: ' "$LOG" | tail -1)"; grep -iE 'reject|stratum|diff|HASH CHECK' "$LOG" | tail -8
 	echo "$(ts) pool targets: $(grep -c 'pool target ' "$LOG") seen, $(grep -c 'pool target .* equals' "$LOG") equal to the rebuilt one, $(grep -c 'share above the pool target, not sent' "$LOG") shares not sent (full hash above the pool target; the "not sent N" in Summary lines is the same running count), exact mode ${VERUS_EXACT_TARGET:-0}"
-	grep -E 'pool target ' "$LOG" | sort -k3 | uniq -f2 -c | sort -rn | head -10; }
+	grep -E 'pool target ' "$LOG" | sort -k3 | uniq -f2 -c | sort -rn | head -10
+	# shares by the pool's answer: the miner counts a share on every answer, "(yes!)" / "(yay!!!)" or "(booooo)" + a reason
+	echo "$(ts) shares: $(grep -cE 'accepted: .*\((yes|yay)' "$LOG") accepted, $(grep -cE 'accepted: .*\(boo' "$LOG") rejected; reject reasons: $(grep -oE 'reject reason: .*' "$LOG" | sort | uniq -c | sort -rn | head -8 | tr -s ' ' | tr '\n' ';')"
+	echo "$(ts) connection events: $(grep -ciE 'stratum connection|timed out|retry after|reconnect' "$LOG"); hash check mismatches: $(grep -c 'full-hash check disagrees' "$LOG")"
+	grep -iE 'stratum connection|timed out|retry after|reconnect|full-hash check disagrees' "$LOG" | head -10; }
+echo "$(ts) miner process: $ALIVE, exit messages: $(grep -ciE 'segfault|abort|out of memory|thread.*(died|failed)' "$LOG")"
+[ $MIN -ge 60 ] && grep -q 'Summary:.*| kH/s T0' "$LOG" && { echo "$(ts) per-thread mean kH/s in blocks of 10 summaries:"; grep -oE 'Summary: .*' "$LOG" | awk '
+	{ v = $2; if ($3 == "MH/s") v *= 1000; if ($3 == "H/s") v /= 1000; tot += v; n++; for (i = 4; i < NF; i++) if ($i ~ /^T[0-9]+$/) { h[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } }
+	function out() { printf "  %3d-%3d total %.1f", NR - n + 1, NR, tot / n; for (j = 1; j <= m; j++) printf " %s %.1f", nm[j], h[nm[j]] / n; print ""; tot = n = 0; for (j = 1; j <= m; j++) h[nm[j]] = 0 }
+	n == 10 { out() } END { if (n) out() }'; }
 echo "$(ts) miner hashrate lines (first/last):"; grep -E 'Total:|Summary:' "$LOG" | sed -n '1p;$p'
 grep -q 'Summary:.*| kH/s T0' "$LOG" && { echo "$(ts) per-thread kH/s (--summary-interval, last 5):"; grep -oE 'Summary: .*' "$LOG" | tail -5; }
 grep -q 'Summary:.*| kH/s T0' "$LOG" && echo "$(ts) per-thread mean kH/s, summaries after the first 5: $(grep -oE 'Summary: .*' "$LOG" | awk 'NR > 5 { n++; for (i = 1; i <= NF; i++) if ($i ~ /^T[0-9]+$/) { s[$i] += $(i + 1); if (!($i in o)) { o[$i] = ++m; nm[m] = $i } } }
@@ -362,5 +373,5 @@ grep -q 'Accounting: ' "$LOG" && echo "$(ts) workers after the first 5 summaries
 	END { if (!n) { print "n/a"; exit } printf "total %.1f |", tot / n; for (j = 1; j <= m; j++) { t = nm[j]; printf " %s %.1f %.2f%% %s |", t, h[t] / n, c[t] / n, (c[t] > 0 ? sprintf("%.1f", h[t] / c[t] * 100) : "n/a") } printf " %d summaries", n }')"
 snap_report
 grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
-echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40; grep -oE 'VERUS_KEYPICK: .*' "$LOG" | sort | uniq | head -20
+echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40; grep -E 'VERUS_KEYPICK: ' "$LOG" | sort -k5 | head -20
 if [ "$THERM" != 0 ]; then therm_report; fi

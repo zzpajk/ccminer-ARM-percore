@@ -44,7 +44,7 @@
 #   compares the SEL the miner logs ("VerusHash 2.3, N nonces per step (SEL X)", else the first "Verus thread" line)
 #   with the SEL asked for: a number in sels, bin:NAME:N, or expectsel=N (for "default" / bin:NAME runs). A mismatch,
 #   or no SEL in the log, prints "SEL CHECK FAILED" and ends the job with exit 1. expectbuild=SHA (7+ hex) also checks
-#   the commit the binary's checkout was built from. Each run prints "binary: PATH, built from SHA".
+#   the build stamp termux-install writes after a successful build (ccminer-verus.commit; side builds: none, "unknown"). Each run prints "binary: PATH, built from SHA".
 # "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
 # (--summary-interval=1), each window starts right after a report, and the next SECONDS reports count. Builds
 # without that report fall back to the mean rate since the start, as before 2026-12-22. Each window also shows
@@ -63,7 +63,9 @@ binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> p
 	for b in "$HOME/ccminer-test/ccminer-$1" "$HOME/ccminer/ccminer-$1"; do [ -x "$b" ] && { echo "$b"; return 0; }; done; return 1; }
 ts() { date '+%F %T'; }
 EXPECTSEL=""; EXPECTBUILD=""
-builtfrom() { git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo unknown; }
+builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
+	local s="$1.commit"; [ "$(basename "$1")" = ccminer-verus ] || s="$(dirname "$1")/ccminer-verus.commit"
+	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then cut -c1-7 "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
 selcheck() { # want log label: 0 if the miner runs SEL want (or nothing is asked)
 	local want=$1 got
 	[ -n "$want" ] || return 0

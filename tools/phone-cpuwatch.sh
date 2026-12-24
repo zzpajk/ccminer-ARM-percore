@@ -12,7 +12,7 @@
 # Extra miner options (e.g. --cpu-priority 1) are passed through. Refuses to run while another ccminer runs.
 # SEL check (reviewer 2026-12-24): with VERUS_SEL=N or expectsel=N, every multi-nonce thread must log SEL N ("VerusHash
 # 2.3, K nonces per step (SEL N)", or the 2.2 line); otherwise "SEL CHECK FAILED" and exit 1 before the measurement.
-# expectbuild=SHA (7+ hex) also checks the commit the binary's checkout was built from (printed as "built from").
+# expectbuild=SHA (7+ hex) also checks the build stamp termux-install writes after a successful build (ccminer-verus.commit).
 # Options of the form VERUS_NAME=value (VERUS_SEL, VERUS_SEL1, VERUS_LANES, VERUS_PRE1) are set in the miner's
 # environment instead (variant comparisons with one binary). Option bin=NAME runs ccminer-NAME from the newest
 # bench build (~/verus-runs/work-bench-*/bin/, e.g. bin=baseline = the unmodified miner) instead of ~/ccminer.
@@ -338,7 +338,10 @@ if [ "$STUNE" = 1 ]; then
 	echo "$(ts) stune read back: $(timeout 30 "$SU" -c "for kv in $ST_LIST; do f=\${kv%%=*}; [ -e \$f ] && printf '%s ' \$(cat \$f); done" </dev/null 2>/dev/null)"
 fi
 sleep 5
-BF=$(git -C "$(dirname "$BIN")" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
+	local s="$1.commit"; [ "$(basename "$1")" = ccminer-verus ] || s="$(dirname "$1")/ccminer-verus.commit"
+	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then cut -c1-7 "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
+BF=$(builtfrom "$BIN")
 echo "$(ts) binary $BIN, built from $BF"
 if [ -n "$EXPECTBUILD" ]; then case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") ;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF"; exit 1;; esac; fi
 WANTSEL=${EXPECTSEL:-${VERUS_SEL:-}}

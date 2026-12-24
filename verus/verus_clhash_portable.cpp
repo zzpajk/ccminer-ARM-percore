@@ -2280,13 +2280,17 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23RC) | VERUS
 /* testing aids (reviewer, 2026-12-24) on the S8 M2 default 1644174720: VERUS_SEL=1644174722 / 1778392450, the branch-free
  * case 0x18 arms (SEL bit 1) with the remainder from the visit's reciprocal (UMULH / SMULH, bit 27); VERUS_SEL=1644191104
  * / 1644223872, the case 0x0c divide started in front of the case jump in lane 0 / both lanes (bits 14 / 14 + 15) */
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* testing aids (reviewer, 2026-12-24): VERUS_SEL=1778392451 / 1778392458, the M2 default 1778392450 with the branch-free
  * case 0x14 arms (SEL bit 0) / the fused pair jump (bit 3 with the threaded dispatch); VERUS_SEL=167779714, the A75's 7552
  * with the SMULH reciprocal (167779712) and the branch-free case 0x18 arms (bit 1) */
 template void verusclhash_port2_2_xN<2, (7299 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7306 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 /* testing aids (reviewer, 2026-12-24, cheaper branch-free 0x14): VERUS_SEL=1778392455, the S8 M2 default 1778392451 with
  * case 0x14's first AES round of pbuf / pbsf once per visit (VERUS_H14, SEL bit 2); VERUS_SEL=7553 / 7557, the A75's 7552
  * with the branch-free case 0x14 arms (bit 0) / and the hoisted first round (bits 0 + 2) */
@@ -2294,8 +2298,12 @@ template void verusclhash_port2_2_xN<2, (7303 | VERUS_R18 | VERUS_R18S | VERUS_V
 template void verusclhash_port2_2_xN<2, 7297 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 7301 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

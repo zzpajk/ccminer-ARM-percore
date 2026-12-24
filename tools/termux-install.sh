@@ -112,8 +112,10 @@ chmod +x "$DIR/start-ccminer.sh" "$DIR/stop-ccminer.sh"
 [ "$BUILD" = 1 ] || { echo "Source is in $DIR (not built: --no-build)."; exit 0; }
 echo "[5/5] Building (several minutes)..."
 [ -x "$DIR/ccminer-verus" ] && cp -f "$DIR/ccminer-verus" "$DIR/ccminer-verus.old"
+rm -f "$DIR/ccminer-verus.commit"   # build stamp: written only after a successful build (phone-perf / phone-cpuwatch expectbuild=)
 for sb in ${ZIPB:-}; do bash "$DIR/build-verus.sh" "$sb" || echo "side build $sb failed"; done
 if bash "$DIR/build-verus.sh" ${ALLV:-}; then
+	git -C "$DIR" rev-parse HEAD > "$DIR/ccminer-verus.commit"
 	echo
 	echo "Binary: $DIR/ccminer-verus  (built from $(git -C "$DIR" rev-parse --short HEAD))"
 	echo "Benchmark: $DIR/ccminer-verus -a verus --benchmark -t $(grep -c ^processor /proc/cpuinfo) --time-limit 20"

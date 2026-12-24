@@ -1817,6 +1817,110 @@ template<int N, int SEL> struct verus_goto_sel<N, SEL, 2> {
 #endif
 
 
+#if defined(__GNUC__)
+/* SEL bit 3 with the threaded dispatch (4096), "fused pair": its own function, because a function whose label addresses
+ * are taken is never inlined and two such dispatch blocks cannot share one function (see verusclhash_port2_2_xN) */
+template<int SEL>
+static __attribute__((noinline)) void verus_fused_pair(__m128i *acc_io, __m128i *const *rs_in, const __m128i *pc0, const __m128i *pc1,
+		uint16_t *const *fr_in, uint16_t *const *fre_in, __m128i *const *gp_in, __m128i *const *gpx_in, uint64_t keyMask)
+{
+	__m128i acc[2] = { acc_io[0], acc_io[1] };
+	__m128i *rs[2] = { rs_in[0], rs_in[1] };
+	uint16_t * __restrict fr[2] = { fr_in[0], fr_in[1] }; uint16_t * __restrict fre[2] = { fre_in[0], fre_in[1] };
+	__m128i *gp[2] = { gp_in[0], gp_in[1] }, *gpx[2] = { gpx_in[0], gpx_in[1] };
+	const __m128i *pcb[2] = { pc0, pc1 };
+	__asm__("" : "+r"(pcb[0])); __asm__("" : "+r"(pcb[1]));
+	/* SEL bit 3 with the threaded dispatch (4096), "fused pair" (reviewer, 2026-12-24): ONE 64-way jump per round
+	 * on the pair (case of lane 0, case of lane 1), from a table of label addresses, no sorting, no extra keys.
+	 * Only pairs of straight-line cases (0x00 0x04 0x08 0x0c 0x10 0x1c, 36 of 64) get one block with both bodies.
+	 * A pair with one loop case (0x14 / 0x18) runs the straight lane's body, then the loop lane's fold-index jump
+	 * (its round count, as in the threaded dispatch); two loop cases take both lanes' fold-index jumps.
+	 * Jumps per round: 1 (36/64), 2 (24/64), 3 (4/64), against 2 in the threaded dispatch. The lanes stay
+	 * independent, so running lane 1 before lane 0 in a round (loop case in lane 0) gives the same hashes.
+	 * Every block ends with its own copy of the next round's pair jump. */
+	static_assert(!(SEL & (VERUS_EDIV0 | VERUS_EDIV1)), "the fused pair dispatch has no early divide");
+	uint64_t i = 0, sa, sb;
+	__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });
+	__m128i rcdec = vreinterpretq_s64_u64((uint64x2_t){ ~0ULL, 0 }); __asm__("" : "+w"(rcdec));
+#define VERUS_FP_LANETAB(P) { \
+		&&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##5,  &&P##6,  &&P##7,  &&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##13, &&P##14, &&P##7, \
+		&&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##21, &&P##22, &&P##7, &&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##29, &&P##30, &&P##7, \
+		&&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##37, &&P##38, &&P##7, &&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##45, &&P##46, &&P##7, \
+		&&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##53, &&P##54, &&P##7, &&P##0, &&P##1, &&P##2, &&P##3, &&P##4, &&P##61, &&P##62, &&P##7 }
+	/* lane 0 then lane 1 (two loop cases), lane 1 alone; lane 0 alone (loop case in lane 0, lane 1 already done):
+	 * only its 16 loop-case bodies are reachable, the other entries point at the straight bodies of tab_a */
+	static const void *const tab_a[64] = VERUS_FP_LANETAB(verus_fpa_);
+	static const void *const tab_b[64] = VERUS_FP_LANETAB(verus_fpb_);
+	static const void *const tab_c[64] = {
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_5,  &&verus_fpc_6,  &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_13, &&verus_fpc_14, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_21, &&verus_fpc_22, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_29, &&verus_fpc_30, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_37, &&verus_fpc_38, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_45, &&verus_fpc_46, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_53, &&verus_fpc_54, &&verus_fpa_7,
+		&&verus_fpa_0, &&verus_fpa_1, &&verus_fpa_2, &&verus_fpa_3, &&verus_fpa_4, &&verus_fpc_61, &&verus_fpc_62, &&verus_fpa_7 };
+	/* the pair table: index case0 << 3 | case1 (case = selector bits 2-4) */
+#define VERUS_FP_ROW(I) &&verus_fps_##I##_0, &&verus_fps_##I##_1, &&verus_fps_##I##_2, &&verus_fps_##I##_3, &&verus_fps_##I##_4, \
+		&&verus_fpsl_##I, &&verus_fpsl_##I, &&verus_fps_##I##_7,
+#define VERUS_FP_LROW &&verus_fpls_0, &&verus_fpls_1, &&verus_fpls_2, &&verus_fpls_3, &&verus_fpls_4, &&verus_fpll, &&verus_fpll, &&verus_fpls_7,
+	static const void *const tab_p[64] = { VERUS_FP_ROW(0) VERUS_FP_ROW(1) VERUS_FP_ROW(2) VERUS_FP_ROW(3) VERUS_FP_ROW(4)
+		VERUS_FP_LROW VERUS_FP_LROW VERUS_FP_ROW(7) };
+#undef VERUS_FP_ROW
+#undef VERUS_FP_LROW
+#undef VERUS_FP_LANETAB
+#if defined(__aarch64__)
+#define VERUS_FP_PIDX(x) __asm__("ubfiz %0, %1, #1, #5\n\tbfxil %0, %2, #2, #3" : "=&r"(x) : "r"(sa), "r"(sb))
+#else
+#define VERUS_FP_PIDX(x) x = ((sa & 0x1c) << 1) | ((sb >> 2) & 7)
+#endif
+	/* the next round's pair jump */
+#define VERUS_FP_NEXT { if (++i == 32) goto verus_fp_done; if (SEL & VERUS_V23RC) rcv = vsubq_s64(rcv, rcdec); \
+		sa = (uint64_t)_mm_cvtsi128_si64_emu(acc[0]); sb = (uint64_t)_mm_cvtsi128_si64_emu(acc[1]); \
+		uint64_t px; VERUS_FP_PIDX(px); goto *tab_p[px]; }
+#define VERUS_FP_R(l, t, s) verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], s, nullptr, nullptr, nullptr, nullptr, rcv);
+	/* the lane bodies for loop cases (and for tab_a / tab_b's straight entries, used by the two-loop pair) */
+#define VERUS_FP_BODY(P, l, s, t, AFTER) P##t: VERUS_FP_R(l, t, s) AFTER
+#define VERUS_FP_LANE(P, l, s, AFTER) \
+	VERUS_FP_BODY(P, l, s, 0, AFTER) VERUS_FP_BODY(P, l, s, 1, AFTER) VERUS_FP_BODY(P, l, s, 2, AFTER) VERUS_FP_BODY(P, l, s, 3, AFTER) \
+	VERUS_FP_BODY(P, l, s, 4, AFTER) VERUS_FP_BODY(P, l, s, 7, AFTER) VERUS_FP_LOOPS(P, l, s, AFTER)
+#define VERUS_FP_LOOPS(P, l, s, AFTER) \
+	VERUS_FP_BODY(P, l, s, 5, AFTER) VERUS_FP_BODY(P, l, s, 13, AFTER) VERUS_FP_BODY(P, l, s, 21, AFTER) VERUS_FP_BODY(P, l, s, 29, AFTER) \
+	VERUS_FP_BODY(P, l, s, 37, AFTER) VERUS_FP_BODY(P, l, s, 45, AFTER) VERUS_FP_BODY(P, l, s, 53, AFTER) VERUS_FP_BODY(P, l, s, 61, AFTER) \
+	VERUS_FP_BODY(P, l, s, 6, AFTER) VERUS_FP_BODY(P, l, s, 14, AFTER) VERUS_FP_BODY(P, l, s, 22, AFTER) VERUS_FP_BODY(P, l, s, 30, AFTER) \
+	VERUS_FP_BODY(P, l, s, 38, AFTER) VERUS_FP_BODY(P, l, s, 46, AFTER) VERUS_FP_BODY(P, l, s, 54, AFTER) VERUS_FP_BODY(P, l, s, 62, AFTER)
+	/* straight pair blocks; straight lane 0 + loop lane 1; loop lane 0 + straight lane 1 (lane 1 first) */
+#define VERUS_FP_SS(I, J) verus_fps_##I##_##J: VERUS_FP_R(0, I, sa) VERUS_FP_R(1, J, sb) VERUS_FP_NEXT
+#define VERUS_FP_SROW(I) VERUS_FP_SS(I, 0) VERUS_FP_SS(I, 1) VERUS_FP_SS(I, 2) VERUS_FP_SS(I, 3) VERUS_FP_SS(I, 4) VERUS_FP_SS(I, 7) \
+	verus_fpsl_##I: VERUS_FP_R(0, I, sa) goto *tab_b[verus_fold_index(sb)]; \
+	verus_fpls_##I: VERUS_FP_R(1, I, sb) goto *tab_c[verus_fold_index(sa)];
+	sa = (uint64_t)_mm_cvtsi128_si64_emu(acc[0]); sb = (uint64_t)_mm_cvtsi128_si64_emu(acc[1]);
+	{ uint64_t px; VERUS_FP_PIDX(px); goto *tab_p[px]; }
+	VERUS_FP_SROW(0) VERUS_FP_SROW(1) VERUS_FP_SROW(2) VERUS_FP_SROW(3) VERUS_FP_SROW(4) VERUS_FP_SROW(7)
+verus_fpll: goto *tab_a[verus_fold_index(sa)];
+	VERUS_FP_LANE(verus_fpa_, 0, sa, goto *tab_b[verus_fold_index(sb)];)
+	VERUS_FP_LANE(verus_fpb_, 1, sb, VERUS_FP_NEXT)
+	VERUS_FP_LOOPS(verus_fpc_, 0, sa, VERUS_FP_NEXT)
+verus_fp_done: ;
+#undef VERUS_FP_PIDX
+#undef VERUS_FP_NEXT
+#undef VERUS_FP_R
+#undef VERUS_FP_BODY
+#undef VERUS_FP_LANE
+#undef VERUS_FP_LOOPS
+#undef VERUS_FP_SS
+#undef VERUS_FP_SROW
+	acc_io[0] = acc[0]; acc_io[1] = acc[1];
+}
+/* only the SEL values that ask for it instantiate the fused pair function */
+template<int SEL, bool ON> struct verus_fp_sel {
+	FORCE_INLINE void run(__m128i *, __m128i *const *, const __m128i *, const __m128i *, uint16_t *const *, uint16_t *const *,
+		__m128i *const *, __m128i *const *, uint64_t) {} };
+template<int SEL> struct verus_fp_sel<SEL, true> {
+	FORCE_INLINE void run(__m128i *acc, __m128i *const *rs, const __m128i *pc0, const __m128i *pc1, uint16_t *const *fr,
+		uint16_t *const *fre, __m128i *const *gp, __m128i *const *gpx, uint64_t keyMask) {
+		verus_fused_pair<SEL>(acc, rs, pc0, pc1, fr, fre, gp, gpx, keyMask); } };
+#endif
 template<int N, int SEL>
 void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t keyMask,
 		uint16_t **fixrand_in, uint16_t **fixrandex_in, __m128i **g_prand_in, __m128i **g_prandex_in, uint64_t *out)
@@ -1844,6 +1948,9 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #if defined(__GNUC__)
 	if ((N == 1 || N == 2) && (SEL & 8192)) {
 		verus_goto_sel<N, SEL, ((N == 1 || N == 2) && (SEL & 8192)) ? ((SEL >> 14) & 3) : -1>::run(acc, rs, (const __m128i (*)[4])pc, (uint16_t *const *)fr, keyMask);   /* (never 2.3) */
+	} else
+	if (N == 2 && (SEL & 4096) && (SEL & 8)) {
+		verus_fp_sel<SEL, (N == 2 && (SEL & 4096) && (SEL & 8))>::run(acc, rs, pc[0], pc[N - 1], (uint16_t *const *)fr, (uint16_t *const *)fre, gp, gpx, keyMask);
 	} else
 	if ((N == 1 || N == 2) && (SEL & 4096)) {
 		/* SEL bit 12 (4096), "threaded": needs fold (1024). Every case body ends with its own copy of the
@@ -2158,6 +2265,12 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23RC) | VERUS
  * / 1644223872, the case 0x0c divide started in front of the case jump in lane 0 / both lanes (bits 14 / 14 + 15) */
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* testing aids (reviewer, 2026-12-24): VERUS_SEL=1778392451 / 1778392458, the M2 default 1778392450 with the branch-free
+ * case 0x14 arms (SEL bit 0) / the fused pair jump (bit 3 with the threaded dispatch); VERUS_SEL=167779714, the A75's 7552
+ * with the SMULH reciprocal (167779712) and the branch-free case 0x18 arms (bit 1) */
+template void verusclhash_port2_2_xN<2, (7299 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7306 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

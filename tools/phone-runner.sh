@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# phone-runner.sh v1.6.9 - lets Claude queue Verus benchmark jobs for this phone through a private GitHub repo.
+# phone-runner.sh v1.6.10 - lets Claude queue Verus benchmark jobs for this phone through a private GitHub repo.
 #
 # The phone polls the jobs repo (git over SSH with a deploy key that can only reach that one repo), runs
 # each new job for this phone and commits the output back. A job can ONLY run one of the scripts in
@@ -21,9 +21,10 @@
 #   commit=<fork commit, full 40-hex SHA> (not needed for info)
 #   arg=<one argument per line>          e.g.  arg=-v   then   arg=baseline x2auto x2percore
 #   timeout=<minutes>                    optional, default 240
-# Results (written by the phone):         results/NAME/<id>/{status,console.log,report.txt}, results/NAME/heartbeat.txt
+# Results (written by the phone):         results/NAME/<id>/{status,console.log,report.txt,failure.txt}, results/NAME/heartbeat.txt
+#   status "failed ... rc=3 out of memory": the build did not fit; "failed ... interrupted": the runner died during the job
 set -u
-RUNNER_VERSION=1.6.9
+RUNNER_VERSION=1.6.10
 JOBS_REPO="${VERUS_JOBS_REPO:-git@github.com:zzpajk/verus-phone-jobs.git}"
 FORK="${VERUS_FORK:-https://github.com/zzpajk/ccminer-ARM-percore.git}"
 CONF="$HOME/.verus-runner.conf"
@@ -36,6 +37,23 @@ LOGF="$HOME/verus-runner.log"
 export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
 
 say() { echo "[$(date '+%F %T')] $*"; }
+# what the kernel killed lately for lack of memory (Android root, read-only), and the memory state
+memkills() {
+	local s; echo "== memory"; grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
+	for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && {
+		echo "== kernel log: processes killed for memory"; timeout 20 "$s" -c dmesg </dev/null 2>/dev/null | grep -iE 'lowmemorykiller.*kill|out of memory|killed process' | tail -12 | cut -c1-200; break; }; done
+}
+# jobs still marked "running" when the runner starts were cut off (Android killed Termux, or the phone restarted)
+mark_interrupted() {
+	local s R id n=0
+	for s in $(grep -ls '^running ' "$DIR/results/$PHONE"/*/status); do
+		R=${s%/status}; id=${R##*/}
+		{ for l in "$RUNS"/*-"$id".log; do [ -f "$l" ] && { echo "== output up to the interruption"; tail -40 "$l"; }; done; memkills; } > "$R/failure.txt" 2>&1
+		echo "failed $(date '+%F %T') interrupted: the runner stopped while this job ran (killed for memory, or a restart); was: $(head -1 "$s")" > "$s"; n=$((n + 1))
+		say "job $id was interrupted"
+	done
+	[ $n -gt 0 ] && push_results "$n interrupted job(s) marked failed"
+}
 running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
 push_results() { # message
@@ -197,8 +215,11 @@ run_job() { # job-file
 			[ -n "$sl" ] && [ "$sl" -nt "$R/status" ] && cp "$sl" "$R/sweep-full.txt" && sed -n '/= RESULT/,$p' "$sl" > "$R/report.txt"
 		fi;;
 	esac
-	echo "$([ "$rc" = 0 ] && echo done || echo failed) $(date '+%F %T') rc=$rc" > "$R/status"
-	push_results "job $id finished rc=$rc"
+	local why=""
+	if [ "$script" = termux-install ] && [ "$rc" != 0 ]; then
+		[ "$rc" = 3 ] && why=" out of memory, the old binary is still in place"; memkills > "$R/failure.txt" 2>&1; fi
+	echo "$([ "$rc" = 0 ] && echo done || echo failed) $(date '+%F %T') rc=$rc$why" > "$R/status"
+	push_results "job $id finished rc=$rc$why"
 	[ "$script" != info ] && lock_release
 	say "job $id finished rc=$rc"
 }
@@ -218,6 +239,7 @@ loop() {
 	command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock   # Termux: keep the CPU awake
 	git -C "$DIR" config user.name "$PHONE"; git -C "$DIR" config user.email "$PHONE@phones.invalid"
 	say "runner $RUNNER_VERSION for $PHONE (device $DEVICE) started (pid $$)"
+	mark_interrupted
 	lock_release   # a lock left by this runner before a crash or restart
 	local last_hb=0 now f id
 	while :; do

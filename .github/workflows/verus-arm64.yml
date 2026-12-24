@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld make autoconf automake libtool pkg-config binutils \
-            libcurl4-openssl-dev libjansson-dev libssl-dev zlib1g-dev
+            libcurl4-openssl-dev libjansson-dev libssl-dev zlib1g-dev time
       - name: Show CPU
         run: |
           grep -m1 Features /proc/cpuinfo
@@ -206,7 +206,10 @@ jobs:
           grep -q 'pristinetest.*PASS' difftest.txt
       - name: One-step build script (build-verus.sh, system clang)
         run: |
-          bash build-verus.sh --system-clang | tee bv.log | tail -5
+          # the same build, with every compiler run measured: fails when one needs more memory than the 4 GB phones have
+          set -o pipefail
+          bash tools/verus-memcheck.sh | tee bv.log | tail -16
+          grep MEMCHECK bv.log | tee -a difftest.txt
           grep -q "restoring jump tables" bv.log
           ./ccminer-verus --version 2>&1 | grep -q 'Verus variant: x2percore+pristine'
           hs=$(./ccminer-verus -a verus --benchmark -t 1 --time-limit 10 --no-color 2>&1 | grep -E '^[0-9]+$' | tail -1)

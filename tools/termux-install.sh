@@ -114,7 +114,8 @@ echo "[5/5] Building (several minutes)..."
 [ -x "$DIR/ccminer-verus" ] && cp -f "$DIR/ccminer-verus" "$DIR/ccminer-verus.old"
 rm -f "$DIR/ccminer-verus.commit"   # build stamp: written only after a successful build (phone-perf / phone-cpuwatch expectbuild=)
 for sb in ${ZIPB:-}; do bash "$DIR/build-verus.sh" "$sb" || echo "side build $sb failed"; done
-if bash "$DIR/build-verus.sh" ${ALLV:-}; then
+bash "$DIR/build-verus.sh" ${ALLV:-}; RC=$?   # 3 = out of memory
+if [ $RC = 0 ]; then
 	git -C "$DIR" rev-parse HEAD > "$DIR/ccminer-verus.commit"
 	echo
 	echo "Binary: $DIR/ccminer-verus  (built from $(git -C "$DIR" rev-parse --short HEAD))"
@@ -129,5 +130,5 @@ if bash "$DIR/build-verus.sh" ${ALLV:-}; then
 	fi
 else
 	[ -x "$DIR/ccminer-verus.old" ] && echo "Build failed; the previous binary is still at $DIR/ccminer-verus.old"
-	exit 1
+	exit $RC
 fi

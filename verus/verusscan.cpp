@@ -466,7 +466,12 @@ static int verus_sel_for_cpu(int cpu)
  * 921.4 -> 932.2 kH/s (the UMULH form 1644174722 was +0.98% cycles). Eight workers, 30 min, mirrored ABBA:
  * s8-4e4f34 (2314 MHz throughout) 5497.8 -> 5541.5 kH/s (+0.8%, M2 threads +1.2%, ~0.9 C cooler); s8-9b3502 (switching
  * 2314 / 2158 MHz) 5381.4 -> 5435.6 (+1.0%, M2 kH/s per MHz +1.2%, same temperature, M2 mean clock 2253 -> 2261).
- * VERUS_SEL=1644174720 / 570432896 / 33561984 run the previous M2 defaults. */
+ * Since 2026-12-24 (evening) also with the case 0x14 inner arms branch-free (SEL bit 0, 1778392451; reviewer round 2).
+ * s8-4e4f34 CPU 4 (0122, 8 runs per form): 2481.4 -> 2461.1 cycles per hash (-0.82%, every run), mispredicts 43.5 -> 34.1,
+ * +234 instructions per hash. Eight workers, 30 min, mirrored ABBA: s8-4e4f34 (2314 MHz throughout) 5534.5 -> 5565.6 kH/s
+ * (+0.56%, M2 threads +0.8%, no hotter); s8-9b3502 (switching 2314 / 2158 MHz) 5391.7 -> 5430.1 (+0.71%, M2 threads +1.1%,
+ * M2 mean clock 2240 -> 2243, same temperature).
+ * VERUS_SEL=1778392450 / 1644174720 / 570432896 / 33561984 run the previous M2 defaults. */
 static inline bool verus_m2_rcp18()
 {
 	static __thread int t = -1;
@@ -1027,7 +1032,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 7552: case 2467:   /* 7552's threaded form is two-lane only: 3 to 5 lanes use the 2467 form */
 				if (verus_x5()) { verus_v23_log(thr_id, 5, 2467); verus_scan_lanes<2467 | VERUS_V23, 5>(&c); }
 				else if (verus_x4()) { verus_v23_log(thr_id, 4, 2467); verus_scan_lanes<2467 | VERUS_V23, 4>(&c); }
-				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 1778392450); verus_scan_lanes<1778392450 | VERUS_V23>(&c); }
+				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 1778392451); verus_scan_lanes<1778392451 | VERUS_V23>(&c); }
 				else if (sel == 7552) { verus_v23_log(thr_id, 2, 7552); verus_scan_lanes<7552 | VERUS_V23>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 2467); verus_scan_lanes<2467 | VERUS_V23, 3>(&c); }
 				else { verus_v23_log(thr_id, 2, 2467); verus_scan_lanes<2467 | VERUS_V23>(&c); }

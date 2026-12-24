@@ -62,7 +62,7 @@ test1() { # version: the 2.3 per-core defaults and the full check, whole-program
 	run reftest 20000 tests/verus_reftest.cpp
 	run fullcheck23 20000 -DVERUS_TEST_V23 tests/verus_fullchecktest.cpp
 	run boundary23 5000 $P -DVERUS_TEST_V23 tests/verus_fullcheckboundary.cpp
-	for t in 2:1778392450 2:1644174720 1:263296 2:7552 2:2467 2:419 4:2467; do n=${t%%:*}; f=${t#*:}
+	for t in 2:1778392451 2:1778392450 2:1644174720 1:263296 2:7552 2:2467 2:419 4:2467; do n=${t%%:*}; f=${t#*:}
 		run "x2test23-$n-$f" 20000 $P -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f tests/verus_x2test.cpp
 	done
 }

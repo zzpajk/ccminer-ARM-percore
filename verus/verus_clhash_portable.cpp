@@ -42,6 +42,7 @@
  * a NEON register for the whole hash and advances by one vector ADD per round ({1, 0}), shared by both lanes of a
  * pair, instead of MOVI all-ones + MOV v.d[0], x per lane and round. Threaded dispatch (4096) and the plain loop. */
 #define VERUS_V23RC 536870912
+#define VERUS_H14 4   /* SEL bit 2 with bit 0 on the 2.3 fold path: case 0x14's first AES round of pbuf / pbsf once per visit (bit 2 elsewhere: the old x2 full14 form) */
 #endif
 
 #include <assert.h>
@@ -1096,6 +1097,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		const __m128i *f_end = prand;              /* key word of the last round (round 0) */
 		uint64_t f_rb = 0, f_rm = 0;               /* VERUS_R18: |divisor| and its reciprocal (f_rm 0: use the divide) */
 		uint64_t f_aes = 0;                        /* AES arms executed so far in case 0x14 */
+		__m128i f_hb = acc, f_hs = acc;            /* VERUS_H14: first AES round of pbuf / pbsf, once per 0x14 visit */
 		__m128i f_ok = acc;                        /* 'onekey' of the last round in case 0x18 */
 		/* index = case | rounds << 3, as lsr #58 + bfxil (two instructions in front of the table load) */
 		uint64_t fidx = ((selector >> 58) & ~(uint64_t)7) | ((selector >> 2) & 7);
@@ -1521,7 +1523,14 @@ if (SEL & 2) {
 			if (0) {
 				/* entry stubs; the empty asm keeps each stub a block of its own, so its two settings are not
 				 * moved in front of the case jump */
-#define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); __asm__ volatile(""); goto verus_f14_##r;
+/* SEL bit 2 with bit 0 (VERUS_H14, reviewer 2026-12-24): the branch-free arms' first AES round of pbuf / pbsf, AESMC(AESE(P, 0)),
+				 * once per visit; each arm then starts with AESE(rc[1], hoisted) (AESE xors its two inputs, so the fresh round key
+				 * is the overwritten register and the hoisted value survives). clang already shares most of it (two arms per
+				 * chain copy), this takes the rest: -18.5 instructions per hash (emulator), bit-exact. */
+#define VERUS_H14SET if ((SEL & 1) && (SEL & VERUS_H14)) { \
+					f_hb = vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(_mm_load_si128_emu(pbuf)), vdupq_n_u8(0)))); \
+					f_hs = vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(_mm_load_si128_emu(pbsf)), vdupq_n_u8(0)))); }
+#define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); VERUS_H14SET __asm__ volatile(""); goto verus_f14_##r;
 				VERUS_S14(7) VERUS_S14(6) VERUS_S14(5) VERUS_S14(4) VERUS_S14(3) VERUS_S14(2) VERUS_S14(1) VERUS_S14(0)
 #undef VERUS_S14
 #define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); \
@@ -1543,9 +1552,17 @@ if (SEL & 2) {
 				const __m128i tc = _mm_load_si128_emu((r) & 1 ? pbuf : pbsf); \
 				const __m128i addc = _mm_xor_si128_emu(onekey, tc); \
 				const __m128i clprodc = _mm_clmulepi64_si128_emu(addc, addc, 0x10); \
-				__m128i ta = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const uint64_t roundidx = f_aes << 2; \
-				AES2(onekey, ta, roundidx); \
+				__m128i ta; \
+				if (SEL & VERUS_H14) { \
+					ta = (r) & 1 ? f_hs : f_hb; \
+					onekey = _mm_aesenc_si128(onekey, rc[roundidx]); \
+					onekey = _mm_aesenc_si128(onekey, rc[roundidx + 2]); \
+					ta = _mm_xor_si128_emu(vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(rc[roundidx + 1]), vreinterpretq_u8_s64(ta)))), rc[roundidx + 3]); \
+				} else { \
+					ta = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
+					AES2(onekey, ta, roundidx); \
+				} \
 				MIX2_EMU(onekey, ta); \
 				const __m128i aesv = _mm_xor_si128_emu(onekey, ta); \
 				const uint64x2_t m = vdupq_n_u64(0 - bit); \
@@ -2270,6 +2287,12 @@ template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S | VERUS_V
  * with the SMULH reciprocal (167779712) and the branch-free case 0x18 arms (bit 1) */
 template void verusclhash_port2_2_xN<2, (7299 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7306 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* testing aids (reviewer, 2026-12-24, cheaper branch-free 0x14): VERUS_SEL=1778392455, the S8 M2 default 1778392451 with
+ * case 0x14's first AES round of pbuf / pbsf once per visit (VERUS_H14, SEL bit 2); VERUS_SEL=7553 / 7557, the A75's 7552
+ * with the branch-free case 0x14 arms (bit 0) / and the hoisted first round (bits 0 + 2) */
+template void verusclhash_port2_2_xN<2, (7303 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 7297 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 7301 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

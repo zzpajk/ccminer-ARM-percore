@@ -40,6 +40,11 @@
 #            default: compares builds, e.g. bin:verus-control23,bin:verus-pgo23,bin:verus-pgo23,bin:verus-control23;
 #            "bin:NAME:N" runs that build with VERUS_SEL=N
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
+#   SEL check (reviewer 2026-12-24, after 0119/0120 ran an old binary that took an unknown SEL as its default): every run
+#   compares the SEL the miner logs ("VerusHash 2.3, N nonces per step (SEL X)", else the first "Verus thread" line)
+#   with the SEL asked for: a number in sels, bin:NAME:N, or expectsel=N (for "default" / bin:NAME runs). A mismatch,
+#   or no SEL in the log, prints "SEL CHECK FAILED" and ends the job with exit 1. expectbuild=SHA (7+ hex) also checks
+#   the commit the binary's checkout was built from. Each run prints "binary: PATH, built from SHA".
 # "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
 # (--summary-interval=1), each window starts right after a report, and the next SECONDS reports count. Builds
 # without that report fall back to the mean rate since the start, as before 2026-12-22. Each window also shows
@@ -57,6 +62,15 @@ case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
 	for b in "$HOME/ccminer-test/ccminer-$1" "$HOME/ccminer/ccminer-$1"; do [ -x "$b" ] && { echo "$b"; return 0; }; done; return 1; }
 ts() { date '+%F %T'; }
+EXPECTSEL=""; EXPECTBUILD=""
+builtfrom() { git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo unknown; }
+selcheck() { # want log label: 0 if the miner runs SEL want (or nothing is asked)
+	local want=$1 got
+	[ -n "$want" ] || return 0
+	got=$(grep -m1 -oE 'VerusHash 2.3, [0-9]+ nonces? per step \(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	[ -n "$got" ] || got=$(grep -m1 -oE 'Verus thread .*\(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	if [ "$got" = "$want" ]; then echo "  SEL check: $3 runs SEL $got as asked"; return 0; fi
+	echo "SEL CHECK FAILED: $3 asked for SEL $want, the miner runs ${got:-no logged SEL}"; return 1; }
 SU=""
 for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 [ -n "$SU" ] || { echo "needs Android root (su): hardware counters are closed to apps (perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null))"; exit 1; }
@@ -157,7 +171,9 @@ fi
 
 # VERUS_* settings go to the environment in every mode (before 2026-11-30 only tid mode did, so stat / record
 # runs given VERUS_V23=1 measured 2.2)
-MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; starts=[1-9]|starts=[1-9][0-9]|starts=[1-9][0-9][0-9]) STARTS=${a#starts=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
+MA=(); for a in "$@"; do case "$a" in passes=[1-9]) PLACEN=${a#passes=};; starts=[1-9]|starts=[1-9][0-9]|starts=[1-9][0-9][0-9]) STARTS=${a#starts=};; VERUS_V23=[01]|VERUS_X4=*|VERUS_X5=*|VERUS_SEL=[0-9]*|VERUS_LANES=[0-9]*|VERUS_KOFF=[0-9]*|VERUS_ADDRLOG=1) export "$a";; bin=*) ;;
+	expectsel=[0-9]*) EXPECTSEL=${a#expectsel=}; case "$EXPECTSEL" in *[!0-9]*) echo "bad $a"; exit 2;; esac;;
+	expectbuild=[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) EXPECTBUILD=${a#expectbuild=}; case "$EXPECTBUILD" in *[!0-9a-f]*) echo "bad $a"; exit 2;; esac;; *) MA+=("$a");; esac; done; set -- ${MA[@]+"${MA[@]}"}
 if [ "$MODE" = place ]; then
 	grep -q VERUS_KPLACE "$BIN" || { echo "$BIN has no VERUS_KPLACE: build it with --side=NAME:COMMIT+keyplace.patch and pass bin=NAME"; exit 1; }
 	# MP = the miner, WP = the process of this shell to wait for (the miner itself, or the su that started it: another
@@ -375,8 +391,12 @@ for cpu in $(echo "$CPUS" | tr ',' ' '); do
 		sleep 10
 		kill -0 "$MP" 2>/dev/null || { echo "$(ts) miner did not start on cpu$cpu:"; tail -5 "$LOG"; MP=""; continue; }
 		echo
-		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
+		BF=$(builtfrom "$RB"); WANT=""
+		case "$sel" in [0-9]*) WANT=$sel;; bin:*:*) WANT=$BSEL;; x3[0-9]*) WANT=${sel#x3};; default|bin:*) WANT=$EXPECTSEL;; esac
+		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); binary $RB, built from $BF; clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
 		grep -E 'VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr' "$LOG" | sed -E 's/^.*(VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr)/  \1/'
+		if ! selcheck "$WANT" "$LOG" "cpu$cpu $sel" || { [ -n "$EXPECTBUILD" ] && case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") false;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF";; esac; }; then
+			kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; echo "$(ts) stopped: wrong binary or SEL"; exit 1; fi
 		case "$MODE" in stat|both)
 			P1MHZ=0; stat_pass "counters, pass 1" "$EV1" | tee "$TMPD/pass1.txt"
 			P1MHZ=$(grep -oE 'effective clock [0-9]+' "$TMPD/pass1.txt" | grep -oE '[0-9]+$' || echo 0)

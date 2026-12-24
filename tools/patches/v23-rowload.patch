@@ -1,0 +1,42 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index 1fae4b2..e31e3d2 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -444,10 +444,11 @@ FORCE_INLINE void verus_v23_rows_at(__m128i *pc, const __m128i *P)
+ }
+ FORCE_INLINE __m128i verus_v23_step_row(__m128i acc, const uint64_t i, const __m128i *row,
+ 		const __m128i vpr, const __m128i vpx, const bool same, const bool early = false,
+-		const bool use_rcv = false, const __m128i rcv = __m128i{})
++		const bool use_rcv = false, const __m128i rcv = __m128i{}, const __m128i *prerow = nullptr)
+ {
+-	const __m128i pqx = _mm_load_si128_emu(row + 2);
+-	const __m128i qpxp = _mm_load_si128_emu(row + 3);
++	/* ROWLOAD (testing aid, tools/patches/v23-rowload.patch): prerow = the two row words, loaded at the round start */
++	const __m128i pqx = prerow ? prerow[0] : _mm_load_si128_emu(row + 2);
++	const __m128i qpxp = prerow ? prerow[1] : _mm_load_si128_emu(row + 3);
+ 	const __m128i rcst = use_rcv ? rcv : _mm_set_epi64x_emu((uint64_t)-1, i + 1);   /* SEL bit 29: from the caller */
+ #ifndef VERUS_V23MASK
+ 	/* the XOR directly, and a (rarely taken) branch when both stores hit one slot. Measured on the S8
+@@ -1029,6 +1030,13 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
+ 		// select random start and order of pbuf processing
+ 		pbuf = (SEL & 8192) ? xpbuf : (SEL & VERUS_V23) ? pbuf_copy + ((SEL & VERUS_V23AT) ? 8 : 4) * (selector & 3) : pbuf_copy + (selector & 3);
+ 		pbsf = (SEL & 8192) ? xpbsf : (SEL & VERUS_V23) ? pbuf + 1 : (SEL & 2048) ? pbuf_copy + ((selector & 3) ^ 1) : pbuf - selector_fudge;   /* 2.3: verus_v23_rows */
++		/* ROWLOAD (testing aid): on the one-lane fold path (A53 / A55 defaults) load the 2.3 step's row words here,
++		 * at the round start, instead of after the round's two key stores (in-order cores stall there). The row is
++		 * the caller's stack table, never written in a round, so this is bit-exact. The empty asm keeps the loads
++		 * in front of the case jump. */
++		constexpr bool ROWLOAD = (SEL & VERUS_V23) && (SEL & 1024) && !(SEL & (4096 | 8192 | VERUS_V23AT));
++		__m128i prerow[2];
++		if (ROWLOAD) { prerow[0] = _mm_load_si128_emu(pbuf + 2); prerow[1] = _mm_load_si128_emu(pbuf + 3); __asm__ volatile("" : "+w"(prerow[0]), "+w"(prerow[1])); }
+ 		/* SEL bit 9 (512), "preload": every case starts by reading *prand, *prandex, *pbuf and *pbsf (before
+ 		 * any store of the round), so they are loaded here, BEFORE the unpredictable case jump. After a
+ 		 * mispredict the case then starts with its operands ready instead of waiting for the loads. */
+@@ -1629,7 +1637,7 @@ if (SEL & 2) {
+ 		static_assert(!((SEL & VERUS_V23) && (SEL & 8192)), "VerusHash 2.3 is not implemented for the goto dispatch");
+ 		/* (all 2.3 callers of this function are in verusclhash_port2_2_xN, whose pc has the table) */
+ 		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0,
+-			(SEL & VERUS_V23RC) != 0, rcv);
++			(SEL & VERUS_V23RC) != 0, rcv, ROWLOAD ? prerow : nullptr);
+ #undef VST_PR
+ #undef VST_PX
+ 	}

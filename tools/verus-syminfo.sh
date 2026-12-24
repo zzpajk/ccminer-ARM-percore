@@ -2,7 +2,7 @@
 # verus-syminfo.sh BINARY... - how the linked (LTO) miner laid out the hot VerusHash functions, without running it.
 # For each binary: every verus_scan_lanes<SEL, LANES> and verusclhash_port2_2_xN<LANES, CS> that survived as its own
 # function (address, size), then for the S8 per-core defaults (A53 one lane 263296 | V23 = 1311872, M2 two lanes
-# 1644174720 | V23 = 1645223296) and the inner clhash each of them actually calls (read from its call list, so a
+# 1778392450 | V23 = 1779441026) and the inner clhash each of them actually calls (read from its call list, so a
 # changed default specialization is followed): which functions they call, the frame they set up, and how many
 # loads/stores touch the stack (spills). An inner clhash that is missing from the list was inlined into its
 # caller(s). verus_full_check (the rare share-candidate check) is reported the same way when it is its own function.
@@ -35,7 +35,7 @@ for B in "$@"; do
 	echo "  verus_full_check: $(awk '$3 ~ /^[tT]$/ && $4 ~ /^verus_full_check\(/' "$T" | grep -q . && echo 'own function' || echo 'NOT present (inlined into its callers)')"
 	# the two default scans, the inner clhash each of them calls (found in its disassembly), then verus_full_check
 	INNER=""
-	for want in 'verus_scan_lanes<1311872, 1>' 'verus_scan_lanes<1645223296, 2>'; do
+	for want in 'verus_scan_lanes<1311872, 1>' 'verus_scan_lanes<1779441026, 2>'; do
 		detail "$want"
 		for m in $(echo "$D" | grep -E '\sbl\s' | sed -nE 's/.*<_Z22verusclhash_port2_2_xNILi([0-9]+)ELi([0-9]+)E.*/\1,\2/p' | sort -u); do
 			case " $INNER " in *" $m "*) ;; *) INNER="$INNER $m";; esac

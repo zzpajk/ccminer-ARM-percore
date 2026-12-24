@@ -1914,10 +1914,10 @@ verus_fp_done: ;
 }
 /* only the SEL values that ask for it instantiate the fused pair function */
 template<int SEL, bool ON> struct verus_fp_sel {
-	static FORCE_INLINE void run(__m128i *, __m128i *const *, const __m128i *, const __m128i *, uint16_t *const *, uint16_t *const *,
+	FORCE_INLINE void run(__m128i *, __m128i *const *, const __m128i *, const __m128i *, uint16_t *const *, uint16_t *const *,
 		__m128i *const *, __m128i *const *, uint64_t) {} };
 template<int SEL> struct verus_fp_sel<SEL, true> {
-	static FORCE_INLINE void run(__m128i *acc, __m128i *const *rs, const __m128i *pc0, const __m128i *pc1, uint16_t *const *fr,
+	FORCE_INLINE void run(__m128i *acc, __m128i *const *rs, const __m128i *pc0, const __m128i *pc1, uint16_t *const *fr,
 		uint16_t *const *fre, __m128i *const *gp, __m128i *const *gpx, uint64_t keyMask) {
 		verus_fused_pair<SEL>(acc, rs, pc0, pc1, fr, fre, gp, gpx, keyMask); } };
 #endif

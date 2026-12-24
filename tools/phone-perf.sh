@@ -303,7 +303,7 @@ stat_pass() { # title events
 	awk -v h="$hs" -v s="$src" -v r=$((r1 - r0)) -v q=$((q1 - q0)) -v w=$((w1 - w0)) 'BEGIN {
 		printf "  %s: %.2f kH/s; worker CPU time %.2f%%, waiting for the CPU %.2f%%", s, h / 1e3, 100 * r / w, 100 * q / w
 		if (r > 0) printf ", %.2f kH/s per CPU second", h / 1e3 * w / r; printf "\n" }'
-	echo "$out" | awk -v hs="$hs" -v all="$all" '
+	echo "$out" | awk -v hs="$hs" -v all="$all" -v p1="${P1MHZ:-0}" '
 		/Total test time/ { for (i = 1; i <= NF; i++) if ($i + 0 > 0) { dur = $i + 0; break } }
 		{ c = $1; gsub(/,/, "", c) }
 		c ~ /^[0-9]+$/ && $2 ~ /^[A-Za-z]/ { n++; name[n] = $2; cnt[$2] = c + 0 }
@@ -313,6 +313,9 @@ stat_pass() { # title events
 			printf "  %-26s %16s %14s %12s\n", "event", "count", "per second", "per hash"
 			for (i = 1; i <= n; i++) { e = name[i]; printf "  %-26s %16.0f %14.0f %12s\n", e, cnt[e], cnt[e] / dur, (hs > 0 ? sprintf("%.2f", cnt[e] / dur / hs) : "n/a") }
 			if (cnt["cpu-cycles"] > 0 && cnt["instructions"] > 0) printf "  IPC %.2f, effective clock %.0f MHz\n", cnt["instructions"] / cnt["cpu-cycles"], cnt["cpu-cycles"] / dur / 1e6
+			# more events than the core has counters: the kernel time-shares them and simpleperf scales the counts. On the
+			# S10 (0007, 0013) pass 2 counted 14-16% too few cycles. Pass 1 is the one to use for cycles/hash then.
+			if (p1 > 0 && cnt["cpu-cycles"] > 0 && cnt["cpu-cycles"] / dur / 1e6 < 0.98 * p1) printf "  WARNING: cycles here are %.0f%% of pass 1 (%.0f vs %.0f MHz): this pass has more events than the core has counters, so its counts are scaled estimates. Use pass 1 for cycles/hash.\n", 100 * cnt["cpu-cycles"] / dur / 1e6 / p1, cnt["cpu-cycles"] / dur / 1e6, p1
 			if (cnt["cpu-cycles"] > 0 && all > 0 && all != hs) printf "  cycles/hash with the rate since the start (the method before 2026-12-22): %.2f\n", cnt["cpu-cycles"] / dur / all
 			if (cnt["branch-instructions"] > 0) printf "  branch-miss rate %.2f%% of branches\n", 100 * cnt["branch-misses"] / cnt["branch-instructions"]
 			else if (cnt["branch-loads"] > 0) printf "  branch-miss rate %.2f%% of branches\n", 100 * cnt["branch-load-misses"] / cnt["branch-loads"]
@@ -375,7 +378,8 @@ for cpu in $(echo "$CPUS" | tr ',' ' '); do
 		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
 		grep -E 'VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr' "$LOG" | sed -E 's/^.*(VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr)/  \1/'
 		case "$MODE" in stat|both)
-			stat_pass "counters, pass 1" "$EV1"
+			P1MHZ=0; stat_pass "counters, pass 1" "$EV1" | tee "$TMPD/pass1.txt"
+			P1MHZ=$(grep -oE 'effective clock [0-9]+' "$TMPD/pass1.txt" | grep -oE '[0-9]+$' || echo 0)
 			[ -n "$EV2" ] && [ "$EV2" != cpu-cycles ] && stat_pass "counters, pass 2 (cache / TLB)" "$EV2";; esac
 		case "$MODE" in record|both|full) record_pass;; esac
 		echo "--- $(ts) final hashrate $(awk -v h="$(rate_hs "$LOG")" 'BEGIN {printf "%.1f kH/s", h / 1e3}'), clock now $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) MHz"

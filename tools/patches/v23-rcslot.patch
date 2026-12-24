@@ -1,0 +1,33 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index 1fae4b2..96aaf19 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -991,7 +991,18 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
+ 
+ 		/* threaded dispatch (4096): the caller already moved the selector to a general register for its jump */
+ 		/* goto dispatch (8192): the caller also wrote the journal and computed prand, prandex, pbuf, pbsf */
+-		const uint64_t selector = (SEL & (4096 | 8192)) ? presel : (uint64_t)_mm_cvtsi128_si64_emu(acc);
++		/* RCSLOT (testing aid): on the one-lane fold path (A53 / A55 defaults) build the 2.3 step's round constant
++		 * (hi -1, lo i + 1) right behind the move of acc to a general register. The next selector instruction waits
++		 * two cycles for that move on the in-order cores, and these instructions do not depend on it. Bit-exact:
++		 * the same constant, only earlier in the round. */
++		constexpr bool RCSLOT = (SEL & VERUS_V23) && (SEL & 1024) && !(SEL & (4096 | 8192 | VERUS_V23AT | VERUS_V23RC));
++		uint64_t selslot = 0; __m128i rcslot = _mm_setzero_si128();
++		if (RCSLOT) {
++			uint64_t next;
++			__asm__("fmov %x0, %d3\n\tmovi %1.2d, #0xffffffffffffffff\n\tadd %x2, %x4, #1\n\tmov %1.d[0], %x2"
++				: "=&r"(selslot), "=&w"(rcslot), "=&r"(next) : "w"(acc), "r"(i));
++		}
++		const uint64_t selector = (SEL & (4096 | 8192)) ? presel : RCSLOT ? selslot : (uint64_t)_mm_cvtsi128_si64_emu(acc);
+ #ifdef VERUS_STATS
+ 		verus_dbg_sel[(verus_dbg_n++) & 1][i] = selector;
+ #endif
+@@ -1629,7 +1640,7 @@ if (SEL & 2) {
+ 		static_assert(!((SEL & VERUS_V23) && (SEL & 8192)), "VerusHash 2.3 is not implemented for the goto dispatch");
+ 		/* (all 2.3 callers of this function are in verusclhash_port2_2_xN, whose pc has the table) */
+ 		if (SEL & VERUS_V23) acc = verus_v23_step_row(acc, i, pbuf, v23_pr, v23_px, prand == prandex, (SEL & VERUS_V23EM) != 0,
+-			(SEL & VERUS_V23RC) != 0, rcv);
++			RCSLOT || (SEL & VERUS_V23RC) != 0, RCSLOT ? rcslot : rcv);
+ #undef VST_PR
+ #undef VST_PX
+ 	}

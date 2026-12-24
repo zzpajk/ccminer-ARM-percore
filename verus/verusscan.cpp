@@ -335,9 +335,9 @@ static void verus_scan_cpuinfo()
 static inline bool verus_sel_ok(long x)
 {
 #ifndef VERUS_ALL_VARIANTS
-	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 3456 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720;   /* 16784768: 7552 + AES row table; 2465 / 417 / 7584 / 3456 / 2104704 / 4201856 / 12590464 / 14687616: 2.3 testing aids */
+	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 3456 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 1644174722 || x == 1778392450 || x == 1644191104 || x == 1644223872;   /* 16784768: 7552 + AES row table; 2465 / 417 / 7584 / 3456 / 2104704 / 4201856 / 12590464 / 14687616: 2.3 testing aids */
 #endif
-	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 3456 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
+	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 1644174722 || x == 1778392450 || x == 1644191104 || x == 1644223872 || x == 3456 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
 }
 
 #ifdef VERUS_PERCORE
@@ -1051,6 +1051,13 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 570432896: verus_v23_log(thr_id, 2, 570432896); verus_scan_lanes<570432896 | VERUS_V23>(&c); break;
 			/* testing aid: 570432896 with the Haraka input tail written by two vector stores (SEL bit 30, PACKBUF) */
 			case 1644174720: verus_v23_log(thr_id, 2, 1644174720); verus_scan_lanes<1644174720 | VERUS_V23>(&c); break;
+			/* testing aids (reviewer, 2026-12-24): 1644174720 with the branch-free case 0x18 arms, remainder from the visit's
+			 * reciprocal (SEL bit 1), and the same with SMULH (bit 27); 1644174720 with the case 0x0c divide started in
+			 * front of the case jump, lane 0 only (bit 14) or both lanes (bits 14 + 15) */
+			case 1644174722: verus_v23_log(thr_id, 2, 1644174722); verus_scan_lanes<1644174722 | VERUS_V23>(&c); break;
+			case 1778392450: verus_v23_log(thr_id, 2, 1778392450); verus_scan_lanes<1778392450 | VERUS_V23>(&c); break;
+			case 1644191104: verus_v23_log(thr_id, 2, 1644191104); verus_scan_lanes<1644191104 | VERUS_V23>(&c); break;
+			case 1644223872: verus_v23_log(thr_id, 2, 1644223872); verus_scan_lanes<1644223872 | VERUS_V23>(&c); break;
 			case 483: verus_v23_log(thr_id, 2, 483); verus_scan_lanes<483 | VERUS_V23>(&c); break;
 			case 419: if (verus_x4()) { verus_v23_log(thr_id, 4, 419); verus_scan_lanes<419 | VERUS_V23, 4>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 419); verus_scan_lanes<419 | VERUS_V23, 3>(&c); }

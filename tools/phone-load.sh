@@ -7,7 +7,107 @@
 # the number of running and blocked (D-state) tasks, the D-state tasks by name (they count in the load
 # average without using CPU), and the processes using the most CPU. Uses Android root (su) when available,
 # because without it Android hides other apps' processes from Termux.
+#
+# phone-load.sh prod [WINDOWS] [MINUTES] [DELAY]   and later   phone-load.sh prod-report
+# Who takes CPU time away from the miner the phone runs in normal use? A benchmark cannot show that: the job runner
+# does not poll, the watchdog and the pool connection are idle. "prod" starts a small root process that outlives this
+# job, waits DELAY minutes (default 10, so that a miner paused for this job is back), takes WINDOWS + 1 (default 3 + 1)
+# snapshots of /proc MINUTES (default 20) apart and ends. It starts, stops and changes nothing, and sleeps in between.
+# "prod-report" prints the CPU time every miner thread missed and who used it. Neither the miner's command line nor
+# any other argument is recorded (pool, wallet), only the script names of bash / sh / node processes.
 set -u
+PW="$HOME/.prodwatch"
+if [ "${1:-}" = prod ] || [ "${1:-}" = prod-report ]; then
+	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
+	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }
+fi
+if [ "${1:-}" = prod ]; then
+	W="${2:-3}"; M="${3:-20}"; D="${4:-10}"
+	for v in "$W" "$M" "$D"; do case "$v" in ''|*[!0-9]*) echo "numbers only"; exit 2;; esac; done
+	[ "$W" -ge 1 ] && [ "$M" -ge 1 ] && [ $((D + W * M)) -le 720 ] || { echo "at least 1 window of 1 minute, 12 h at most"; exit 2; }
+	if [ -f "$PW.pid" ] && [ "$(cat "/proc/$(cat "$PW.pid")/comm" 2>/dev/null)" = prodwatch ]; then echo "a sampler is already running"; exit 1; fi
+	rm -f "$PW".snap.* "$PW.done"
+	cat > "$PW.sh" <<'EOS'
+o=$1; w=$2; m=$3; d=$4
+umask 022; echo prodwatch > /proc/$$/comm; echo $$ > $o.pid
+snap() {
+	echo @uptime; cat /proc/uptime
+	echo @stat; grep -E "^(cpu[0-9]|processes|ctxt)" /proc/stat
+	for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "@freq ${c##*/}"; cat $c/cpufreq/stats/time_in_state; done
+	echo @irq; cat /proc/interrupts
+	echo @proc; cat /proc/[0-9]*/stat
+	for p in /proc/[0-9]*; do
+		n=""; read -r n < $p/comm
+		case "$n" in
+		ccminer*) echo "@miner ${p#/proc/} $(grep Cpus_allowed_list $p/status | tr -s "\t" " ") cpuset $(cat $p/cpuset)"
+			for t in $p/task/*; do echo "@thread ${t##*/} $(cat $t/schedstat || echo 0 0 0) $(cat $t/stat)"; done;;
+		bash|sh|node|python*) echo "@label ${p#/proc/} $(tr "\0" "\n" < $p/cmdline | grep -oE "[A-Za-z0-9_-]+\.(sh|js|py)$|verusproxy-setup" | head -2 | tr "\n" " ")";;
+		esac
+	done
+	echo "@cpusets foreground $(cat /dev/cpuset/foreground/cpus) background $(cat /dev/cpuset/background/cpus) system-background $(cat /dev/cpuset/system-background/cpus)"
+}
+sleep $((d * 60)); i=0
+while :; do snap > $o.snap.$i 2>/dev/null; [ $i -ge $w ] && break; i=$((i + 1)); sleep $((m * 60)); done
+echo done > $o.done; rm -f $o.pid
+EOS
+	timeout 20 "$SU" -c "setsid sh $PW.sh $PW $W $M $D </dev/null >/dev/null 2>&1 &" </dev/null
+	sleep 2; p=$("$SU" -c "cat $PW.pid" </dev/null 2>/dev/null)
+	echo "$(date '+%F %T') sampler pid ${p:-NOT STARTED}: $((W + 1)) snapshots $M min apart, the first in $D min"
+	[ -n "$p" ]; exit
+fi
+if [ "${1:-}" = prod-report ]; then
+	n=$("$SU" -c "ls $PW.snap.* | wc -l" </dev/null 2>/dev/null)
+	echo "$(date '+%F %T') $n snapshots, sampler $("$SU" -c "[ -f $PW.done ] && echo finished || echo NOT finished" </dev/null)"
+	[ "${n:-0}" -ge 2 ] || exit 1
+	T="$HOME/.prodwatch.tmp"; i=0; while [ $i -lt "$n" ]; do timeout 20 "$SU" -c "cat $PW.snap.$i" </dev/null > "$T.$i"; i=$((i + 1)); done
+	rep() { # first last detail
+		awk -v detail="$3" -v hz="$(getconf CLK_TCK 2>/dev/null || echo 100)" '
+		FNR == 1 { fi++ }
+		$1 == "@miner" { mi[fi] = $2; if (fi == 2) minfo = $0; next }
+		$1 == "@label" { lb[$2] = $3 " " $4; next }
+		$1 == "@cpusets" { cs = $0; next }
+		$1 == "@thread" { a = index($0, "("); b = match($0, /\)[^)]*$/); split(substr($0, b + 2), r, " "); k = $2 SUBSEP r[20]
+			run = $3 / 1e9; if (run <= 0) run = (r[12] + r[13]) / hz
+			if (fi == 1) { tr[k] = run; tw[k] = $4 / 1e9; ts[k] = $5 } else if (k in tr) { tn[++nt] = $2; tc[nt] = r[37]; t1[nt] = run - tr[k]; t2[nt] = $4 / 1e9 - tw[k]; t3[nt] = $5 - ts[k] } next }
+		/^@/ { sec = $1; cpu = $2; next }
+		sec == "@uptime" { up[fi] = $1; next }
+		sec == "@stat" { if ($1 ~ /^cpu/) { for (i = 2; i <= 8; i++) st[fi, $1, i] = $i; if (fi == 2) cn[++nc] = $1 } else ct[fi, $1] = $2; next }
+		sec == "@freq" { if (fi == 1) f0[cpu, $1] = $2; else { d = $2 - f0[cpu, $1]; ft[cpu] += d; fs[cpu] += d * $1 } next }
+		sec == "@irq" { if ($1 !~ /:$/) { ncol = NF; next }
+			for (i = 2; i <= ncol + 1 && i <= NF; i++) { if ($i !~ /^[0-9]+$/) break
+				if (fi == 1) q[$1, i] = $i; else { qt[i] += $i - q[$1, i]; if (i == 2) { q0[$1] = $i - q[$1, i]; qn[$1] = $(ncol + 2) " " $NF } } } next }
+		sec == "@proc" { a = index($0, "("); b = match($0, /\)[^)]*$/); if (!a || !b) next
+			nm = substr($0, a + 1, b - a - 1); if (split(substr($0, b + 2), r, " ") < 20) next
+			k = $1 + 0 SUBSEP r[20]; o = r[12] + r[13]; c = r[14] + r[15]
+			if (fi == 1) { po[k] = o; pc[k] = c } else { dn[++np] = nm; dp[np] = $1 + 0; d1[np] = o - po[k]; d2[np] = c - pc[k] } }
+		END {
+			w = up[2] - up[1]; for (c in ft) if (fs[c] / ft[c] > hi) hi = fs[c] / ft[c]
+			for (i = 1; i <= nt; i++) if (t1[i] / w > 0.5) { c = "cpu" tc[i]; l = 100 * (1 - t1[i] / w); slow = (fs[c] / ft[c] < 0.85 * hi); if (slow) { A += l; na++ } else { B += l; nb++ }
+				line[tc[i]] = sprintf("  worker on %s (mean clock %.0f MHz): ran %.2f%%, waited %.2f%%, %.0f switches/s", c, fs[c] / ft[c] / 1000, 100 * t1[i] / w, 100 * t2[i] / w, t3[i] / w) }
+				else { o1 += t1[i]; no++ }
+			printf "window %.0f s, uptime %.0f to %.0f s, miner %s: %d slow-core workers missed %.2f%% of one CPU in total, %d fast-core workers %.2f%%; the miner'"'"'s other %d threads used %.2f%%\n", w, up[1], up[2], (mi[1] == "" || mi[2] == "" ? "NOT RUNNING" : mi[1] == mi[2] ? "same process" : "RESTARTED"), na, A, nb, B, no, 100 * o1 / w
+			for (i = 1; i <= np; i++) if (dn[i] !~ /^ccminer/) all += d1[i] + d2[i]
+			printf "  all other processes that lived through the window (with their finished children): %.2f%% of one CPU; %.1f new processes/s, %.0f context switches/s\n", all / hz / w * 100, (ct[2, "processes"] - ct[1, "processes"]) / w, (ct[2, "ctxt"] - ct[1, "ctxt"]) / w
+			if (!detail) exit
+			print "  " minfo; print "  " cs
+			for (c = 0; c < 16; c++) if (c in line) print line[c]
+			for (j = 1; j <= nc; j++) { c = cn[j]; printf "  %s:", c; split("- user nice system idle iowait irq softirq", nmz, " "); for (i = 2; i <= 8; i++) printf " %s %.1f", nmz[i], (st[2, c, i] - st[1, c, i]) / hz / w * 100; printf " | interrupts %.0f/s\n", qt[substr(c, 4) + 2] / w }
+			print "  processes, % of one CPU, own + finished children:"
+			for (t = 1; t <= 45; t++) { m = 0; for (i = 1; i <= np; i++) if (!(i in u) && (!m || d1[i] + d2[i] > d1[m] + d2[m])) m = i
+				if (!m || d1[m] + d2[m] <= 0) break; u[m] = 1; printf "    %6.3f + %6.3f  %s %s\n", d1[m] / hz / w * 100, d2[m] / hz / w * 100, dn[m], lb[dp[m]] }
+			printf "  top interrupts on cpu0 (per second):"
+			for (t = 1; t <= 8; t++) { m = ""; for (i in q0) if (!(i in uq) && (m == "" || q0[i] > q0[m])) m = i
+				if (m == "" || q0[m] <= 0) break; uq[m] = 1; printf "%s %s %s %.0f", (t > 1 ? "," : ""), m, qn[m], q0[m] / w }
+			printf "\n" }' "$T.$1" "$T.$2"; }
+	i=1; while [ $i -lt "$n" ]; do rep $((i - 1)) $i 0; i=$((i + 1)); done
+	echo "== all windows together"; rep 0 $((n - 1)) 1
+	rm -f "$T".*
+	echo "== Android services that are not simply running or stopped"
+	"$SU" -c 'getprop | grep "init.svc\." | grep -vE "\[(running|stopped)\]"' </dev/null 2>/dev/null
+	echo "== init messages in the kernel log (which covers $("$SU" -c 'dmesg' </dev/null 2>/dev/null | sed -n '1p;$p' | grep -oE '[0-9]+\.[0-9]+' | tr '\n' ' '))"
+	"$SU" -c 'dmesg' </dev/null 2>/dev/null | grep -E 'init: ' | sed -E 's/^\[[^]]*\] *//; s/[0-9]+/N/g' | sort | uniq -c | sort -rn | head -15 | cut -c1-200
+	exit 0
+fi
 SEC="${1:-10}"; DIAG=0; [ "${2:-}" = diag ] && DIAG=1
 case "$SEC" in ''|*[!0-9]*|0) SEC=10;; esac
 SU=""

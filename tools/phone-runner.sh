@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# phone-runner.sh v1.6.8 - lets Claude queue Verus benchmark jobs for this phone through a private GitHub repo.
+# phone-runner.sh v1.6.9 - lets Claude queue Verus benchmark jobs for this phone through a private GitHub repo.
 #
 # The phone polls the jobs repo (git over SSH with a deploy key that can only reach that one repo), runs
 # each new job for this phone and commits the output back. A job can ONLY run one of the scripts in
@@ -23,7 +23,7 @@
 #   timeout=<minutes>                    optional, default 240
 # Results (written by the phone):         results/NAME/<id>/{status,console.log,report.txt}, results/NAME/heartbeat.txt
 set -u
-RUNNER_VERSION=1.6.8
+RUNNER_VERSION=1.6.9
 JOBS_REPO="${VERUS_JOBS_REPO:-git@github.com:zzpajk/verus-phone-jobs.git}"
 FORK="${VERUS_FORK:-https://github.com/zzpajk/ccminer-ARM-percore.git}"
 CONF="$HOME/.verus-runner.conf"
@@ -219,11 +219,14 @@ loop() {
 	git -C "$DIR" config user.name "$PHONE"; git -C "$DIR" config user.email "$PHONE@phones.invalid"
 	say "runner $RUNNER_VERSION for $PHONE (device $DEVICE) started (pid $$)"
 	lock_release   # a lock left by this runner before a crash or restart
-	local last_hb=0 now
+	local last_hb=0 now f id
 	while :; do
 		( cd "$DIR" && git pull -q --rebase --autostash origin main ) >/dev/null 2>&1 || { say "pull failed (network?)"; git -C "$DIR" rebase --abort >/dev/null 2>&1; }
-		for f in $(ls "$DIR/jobs/$PHONE"/*.job 2>/dev/null | sort); do
-			[ -f "$DIR/results/$PHONE/$(basename "$f" .job)/status" ] && continue
+		# no process per job file here: this runs every minute next to the miner, and a basename per finished job
+		# adds up on a phone with 160 jobs
+		for f in "$DIR/jobs/$PHONE"/*.job; do
+			[ -f "$f" ] || continue
+			id=${f##*/}; [ -f "$DIR/results/$PHONE/${id%.job}/status" ] && continue
 			run_job "$f"; lock_release; last_hb=$(date +%s)   # release also after early failures (no-op if not held)
 		done
 		now=$(date +%s)

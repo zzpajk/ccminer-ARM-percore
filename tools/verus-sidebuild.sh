@@ -20,7 +20,7 @@ for spec in "$@"; do
 	case "$name" in ''|*[!a-z0-9-]*) echo "side $spec: bad name"; rc=1; continue;; esac
 	case "$commit" in *[!0-9a-f]*) echo "side $spec: commit must be a full hex id"; rc=1; continue;; esac
 	[ ${#commit} -eq 40 ] || { echo "side $spec: commit must be the full 40-character id"; rc=1; continue; }
-	echo "== side build ccminer-$name: $commit${patches:+ + $patches}"
+	echo "== side build ccminer-$name: $commit${patches:+ + $patches}"; rm -f "$OUT/ccminer-$name.commit"
 	rm -rf "$S"; git init -q "$S" && git -C "$S" fetch -q --depth 1 "$REPO" "$commit" && git -C "$S" checkout -q FETCH_HEAD \
 		|| { echo "  could not fetch $commit"; rc=1; continue; }
 	echo "  $(git -C "$S" log -1 --format='%h %cd %s' --date=short | cut -c1-100)"
@@ -45,7 +45,8 @@ for spec in "$@"; do
 	git -C "$S" diff --stat | tail -1 | sed 's/^/  /'
 	cp -f "$HERE/build-verus.sh" "$S/build-verus.sh"   # the same driver for every build
 	if VERUS_WORK="$HOME/ccminer-verus-build-side" bash "$S/build-verus.sh" > "$S.log" 2>&1 && [ -x "$S/ccminer-verus" ]; then
-		cp -f "$S/ccminer-verus" "$OUT/ccminer-$name"; echo "  built $OUT/ccminer-$name"
+		rm -f "$OUT/ccminer-$name.commit"; cp -f "$S/ccminer-verus" "$OUT/ccminer-$name"; echo "  built $OUT/ccminer-$name"
+		echo "$commit${patches:++$patches}" > "$OUT/ccminer-$name.commit"   # build stamp (phone-perf / phone-cpuwatch expectbuild=)
 		bash "$HERE/tools/verus-syminfo.sh" "$OUT/ccminer-$name" | sed 's/^/  /'
 	else
 		echo "  BUILD FAILED:"; tail -15 "$S.log" | sed 's/^/    /'; rc=1

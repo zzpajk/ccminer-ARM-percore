@@ -978,12 +978,40 @@ FORCE_INLINE __m128i verus_rem_fmov(uint32_t r)
 	return _mm_cvtsi32_si128_emu((int32_t)r);
 #endif
 }
+/* SEL bits 14 / 15 (16384 / 32768) with the threaded dispatch (4096) in 2.3, testing aid "early divide" (reviewer,
+ * 2026-12-24): lane 0 (bit 14) / the last lane (bit 15) starts the case 0x0c divide in front of its case jump, in
+ * every round, so the divide runs while a mispredicted jump is refetched. The dividend is formed in general
+ * registers (low 64 bits of acc ^ *prand ^ *pbsf, as the case does) and is 0 when the round is not case 0x0c (the
+ * divider then finishes at once). The case body only does the msub. (Outside the goto dispatch, 8192, bits 14-15
+ * are free: there they are the "arms" count.) */
+#define VERUS_EDIV0 16384
+#define VERUS_EDIV1 32768
+struct verus_ediv { uint64_t d; int64_t q; };
+FORCE_INLINE verus_ediv verus_ediv0c(uint64_t selv, const __m128i *rs, const __m128i *pcb, uint64_t keyMask, uint64_t rowstride)
+{
+	/* byte offsets: key word (selv >> 5) & keyMask, buffer row (selv & 3) of rowstride words, its word 1 (pbsf) */
+	const uint64_t x = *(const verus_u64_alias *)((const char *)rs + (((selv >> 5) & keyMask) << 4));
+	const uint64_t s = *(const verus_u64_alias *)((const char *)(pcb + 1) + ((selv & 3) << (rowstride == 8 ? 7 : 6)));
+	const int64_t b = (int64_t)(int32_t)(uint32_t)selv;
+	uint64_t d;
+	int64_t q;
+#if defined(__aarch64__)
+	/* csel in asm: in C the compiler turns the zero dividend into a branch around the loads (1 in 8 mispredicts) */
+	__asm__("cmp %1, #0xc\n\tcsel %0, %2, xzr, eq" : "=r"(d) : "r"(selv & 0x1c), "r"(selv ^ x ^ s) : "cc");
+	/* volatile: the result is only used in the case 0x0c body, and the compiler would sink the divide into it */
+	__asm__ volatile("sdiv %0, %1, %2" : "=r"(q) : "r"(d), "r"(b));
+#else
+	d = ((selv & 0x1c) == 0x0c) ? (selv ^ x ^ s) : 0;
+	q = b ? (int64_t)d / b : 0;
+#endif
+	return verus_ediv{ d, q };
+}
 template<int SEL, int FIXC = -1>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
 		uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex, uint64_t presel = 0,
 		__m128i *xprand = nullptr, __m128i *xprandex = nullptr, const __m128i *xpbuf = nullptr, const __m128i *xpbsf = nullptr,
-		const __m128i rcv = __m128i{})
+		const __m128i rcv = __m128i{}, const bool ediv = false, const verus_ediv ed = verus_ediv{ 0, 0 })
 {
 	__m128i const *pbuf, *pbsf;
 
@@ -1186,10 +1214,13 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			acc = _mm_xor_si128_emu(add1, acc);
 			if (SEL & 2097152) __asm__ volatile("" : "+w"(acc) : "w"(y0c));   /* the divide waits on this, so the load is issued first */
 
-			const int64_t dividend = _mm_cvtsi128_si64_emu(acc);
+			const int64_t dividend = ediv ? (int64_t)ed.d : _mm_cvtsi128_si64_emu(acc);
                         asm(".global __use_realtime_division\n");
 			__m128i modulo;
 #if defined(__aarch64__)
+			if (ediv) {   /* early divide (SEL bits 14 / 15): the quotient is ready, only the msub is left */
+				modulo = _mm_cvtsi32_si128_emu((int32_t)(uint32_t)((uint64_t)dividend - (uint64_t)ed.q * (uint64_t)(int64_t)divisor));
+			} else
 			if (SEL & 4194304) {   /* SEL bit 22 (test 2026-11-30): FMOV Sd, Wn puts the remainder in lane 0 and clears the rest */
 				const uint32_t r_ = (uint32_t)VERUS_ABL_MOD(dividend, divisor);
 				__asm__("fmov %s0, %w1" : "=w"(modulo) : "r"(r_));
@@ -1560,7 +1591,9 @@ if (SEL & 2) {
 				const __m128i okd = _mm_xor_si128_emu(onekey, td); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(okd); \
-				const __m128i modulo = (SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
+				/* with bit 25 the remainder from the visit's reciprocal (no divide per arm, reviewer 2026-12-24) */ \
+				const __m128i modulo = ((SEL & VERUS_R18) || ((SEL & VERUS_R18T) && f_rm)) ? _mm_cvtsi32_si128((int32_t)((SEL & VERUS_R18S) ? verus_rem_srcp(dividend, f_rb, f_rm) : verus_rem_rcp(dividend, f_rb, f_rm))) : \
+					(SEL & 8388608) ? verus_rem_fmov((uint32_t)VERUS_ABL_MOD(dividend, divisor)) : _mm_cvtsi32_si128(VERUS_ABL_MOD(dividend, divisor)); /* SEL bit 23: FMOV (test 2026-11-30) */ \
 				const __m128i accd = _mm_xor_si128_emu(modulo, acc); \
 				const __m128i tcl = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const __m128i addc = _mm_xor_si128_emu(onekey, tcl); \
@@ -1817,8 +1850,12 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		 * next lane's case jump (computed goto through a table of label addresses: ldr + br, no adr/add,
 		 * no shared jump block to branch back to). Bodies are specialised per fold index; in front of the
 		 * jump there is only the index (fmov, lsr, bfxil), the rest of the round set-up runs after it. */
-#define VERUS_TH_NEXT(tab, l) { selv = (uint64_t)_mm_cvtsi128_si64_emu(acc[l]); goto *tab[verus_fold_index(selv)]; }
-#define VERUS_TH_BODY(P, l, t, AFTER) P##t: verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], selv, nullptr, nullptr, nullptr, nullptr, rcv); AFTER
+		static_assert(!(!(SEL & 8192) && (SEL & (VERUS_EDIV0 | VERUS_EDIV1)) && !(SEL & VERUS_V23)), "the early divide (SEL bits 14 / 15) is a 2.3 form");
+#define VERUS_TH_EDIV(l) ((SEL & VERUS_V23) && ((l) == 0 ? (SEL & VERUS_EDIV0) : (SEL & VERUS_EDIV1)) != 0)
+#define VERUS_TH_NEXT(tab, l) { selv = (uint64_t)_mm_cvtsi128_si64_emu(acc[l]); \
+		if (VERUS_TH_EDIV(l)) edv[l] = verus_ediv0c(selv, rs[l], pcb[l], keyMask, (SEL & VERUS_V23AT) ? 8 : 4); \
+		goto *tab[verus_fold_index(selv)]; }
+#define VERUS_TH_BODY(P, l, t, AFTER) P##t: verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], selv, nullptr, nullptr, nullptr, nullptr, rcv, VERUS_TH_EDIV(l), edv[l]); AFTER
 #define VERUS_TH_LANE(P, l, AFTER) \
 		VERUS_TH_BODY(P, l, 0, AFTER) VERUS_TH_BODY(P, l, 1, AFTER) VERUS_TH_BODY(P, l, 2, AFTER) VERUS_TH_BODY(P, l, 3, AFTER) \
 		VERUS_TH_BODY(P, l, 4, AFTER) VERUS_TH_BODY(P, l, 7, AFTER) \
@@ -1855,6 +1892,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		const __m128i *pcb[N];
 #pragma clang loop unroll(full)
 		for (int l = 0; l < N; l++) { pcb[l] = pc[l]; __asm__("" : "+r"(pcb[l])); }
+		verus_ediv edv[N] = {};   /* early divide (SEL bits 14 / 15) of each lane's current round */
 		VERUS_TH_NEXT(tab_a, 0)
 		/* after a lane-0 body: with two lanes the other lane's jump, with one lane the next round */
 #define VERUS_TH_AFTER_A { if (N == 2) VERUS_TH_NEXT(tab_b, N - 1) if (++i == 32) goto verus_th_done; VERUS_TH_RCINC VERUS_TH_NEXT(tab_a, 0) }
@@ -1863,6 +1901,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		VERUS_TH_LANE(verus_tb_, N - 1, VERUS_TH_AFTER_B)
 	verus_th_done: ;
 #undef VERUS_TH_NEXT
+#undef VERUS_TH_EDIV
 #undef VERUS_TH_BODY
 #undef VERUS_TH_LANE
 #undef VERUS_TH_AFTER_A
@@ -2114,6 +2153,13 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL=570432896 / VERUS_SEL1=537134208: 33561984 / 263296 with the 2.3 round constant in a NEON register (SEL bit 29) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* testing aids (reviewer, 2026-12-24) on the S8 M2 default 1644174720: VERUS_SEL=1644174722 / 1778392450, the branch-free
+ * case 0x18 arms (SEL bit 1) with the remainder from the visit's reciprocal (UMULH / SMULH, bit 27); VERUS_SEL=1644191104
+ * / 1644223872, the case 0x0c divide started in front of the case jump in lane 0 / both lanes (bits 14 / 14 + 15) */
+template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

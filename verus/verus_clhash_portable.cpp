@@ -18,6 +18,28 @@
  **/
 
 
+/* VERUS_SPLIT (set by build-verus.sh): this file is compiled in pieces, because all lane-code instantiations in one
+ * compiler run need more than 2 GB of memory, which the 4 GB phones do not have. verus_clhash_part1.cpp ... part5.cpp
+ * include this file with VERUS_PART = 1 ... 5: such a part holds only the instantiations in its VERUS_GROUP. The file
+ * itself is part 0: the last group and everything that is not a template. The parts are linked in the order of the
+ * groups, this file last, so the binary is byte for byte the one a single compiler run gives (checked 2026-12-24).
+ * Without VERUS_SPLIT everything is compiled here (tests, old builds). CI fails when a piece needs too much memory
+ * (tools/verus-memcheck.sh): then move an instantiation to another group or behind VERUS_ALL_VARIANTS. */
+#ifdef VERUS_SPLIT
+#	ifndef VERUS_PART
+#		define VERUS_PART 0
+#	endif
+#	define VERUS_GROUP(k) (VERUS_PART == (k))
+#else
+#	define VERUS_PART 0
+#	define VERUS_GROUP(k) 1
+#endif
+#if VERUS_PART > 0
+#	define VERUS_XF inline   /* external functions: defined once, in part 0 */
+#else
+#	define VERUS_XF
+#endif
+
 #include "haraka_portable.h"
 #ifndef VERUS_V23
 #define VERUS_V23 1048576   /* SEL bit 20, VerusHash 2.3 (as in verus_clhash.h) */
@@ -42,6 +64,7 @@
  * a NEON register for the whole hash and advances by one vector ADD per round ({1, 0}), shared by both lanes of a
  * pair, instead of MOVI all-ones + MOV v.d[0], x per lane and round. Threaded dispatch (4096) and the plain loop. */
 #define VERUS_V23RC 536870912
+#define VERUS_H14 4   /* SEL bit 2 with bit 0 on the 2.3 fold path: case 0x14's first AES round of pbuf / pbsf once per visit (bit 2 elsewhere: the old x2 full14 form) */
 #endif
 
 #include <assert.h>
@@ -131,7 +154,7 @@ FORCE_INLINE __m128i _mm_mulhrs_epi16_emu(__m128i _a, __m128i _b)
 #endif
 }
 
- __m128i _mm_set_epi64x_emu(uint64_t hi, uint64_t lo)
+VERUS_XF __m128i _mm_set_epi64x_emu(uint64_t hi, uint64_t lo)
 {
 	__m128i result;
 	((uint64_t *)&result)[0] = lo;
@@ -139,7 +162,7 @@ FORCE_INLINE __m128i _mm_mulhrs_epi16_emu(__m128i _a, __m128i _b)
 	return result;
 }
 
- __m128i _mm_cvtsi64_si128_emu(uint64_t lo)
+VERUS_XF __m128i _mm_cvtsi64_si128_emu(uint64_t lo)
 {
 	__m128i result;
 	((uint64_t *)&result)[0] = lo;
@@ -147,12 +170,12 @@ FORCE_INLINE __m128i _mm_mulhrs_epi16_emu(__m128i _a, __m128i _b)
 	return result;
 }
 
- int64_t _mm_cvtsi128_si64_emu(const __m128i &a)
+VERUS_XF int64_t _mm_cvtsi128_si64_emu(const __m128i &a)
 {
 	return *(int64_t *)&a;
 }
 
- int32_t _mm_cvtsi128_si32_emu(__m128i &a)
+VERUS_XF int32_t _mm_cvtsi128_si32_emu(__m128i &a)
 {
 	return *(int32_t *)&a;
 }
@@ -180,7 +203,7 @@ return vreinterpretq_m128i_s32(vsetq_lane_s32(lo, vdupq_n_s32(0), 0));
 }
 typedef uint8_t u_char;
 
-__m128i _mm_setr_epi8_emu(u_char c0, u_char c1, u_char c2, u_char c3, u_char c4, u_char c5, u_char c6, u_char c7, u_char c8, u_char c9, u_char c10, u_char c11, u_char c12, u_char c13, u_char c14, u_char c15)
+VERUS_XF __m128i _mm_setr_epi8_emu(u_char c0, u_char c1, u_char c2, u_char c3, u_char c4, u_char c5, u_char c6, u_char c7, u_char c8, u_char c9, u_char c10, u_char c11, u_char c12, u_char c13, u_char c14, u_char c15)
 {
 	__m128i result;
 	((uint8_t *)&result)[0] = c0;
@@ -230,7 +253,7 @@ __m128i _mm_setr_epi8_emu(u_char c0, u_char c1, u_char c2, u_char c3, u_char c4,
 	ret; \
 })
 
- __m128i _mm_srli_si128_emu_old(__m128i a, int imm8)
+VERUS_XF __m128i _mm_srli_si128_emu_old(__m128i a, int imm8)
 {
 	unsigned char result[16];
 	uint8_t shift = imm8 & 0xff;
@@ -266,27 +289,27 @@ __m128i _mm_setr_epi8_emu(u_char c0, u_char c1, u_char c2, u_char c3, u_char c4,
 	return *(__m128i *)result;
 }
 
- __m128i _mm_xor_si128_emu(__m128i a, __m128i b)
+VERUS_XF __m128i _mm_xor_si128_emu(__m128i a, __m128i b)
 {
 	return a^ b; //vreinterpretq_m128i_s32( veorq_s32(vreinterpretq_s32_m128i(a), vreinterpretq_s32_m128i(b)) );
 
 }
 
- __m128i _mm_load_si128_emu(const void *p)
+VERUS_XF __m128i _mm_load_si128_emu(const void *p)
 {
 
 return vreinterpretq_m128i_s32(vld1q_s32((int32_t *)p));
 //	return *(__m128i *)p;
 }
 
- void _mm_store_si128_emu(void *p, __m128i val)
+VERUS_XF void _mm_store_si128_emu(void *p, __m128i val)
 {
 	
   vst1q_s32((int32_t*) p, vreinterpretq_s32_m128i(val));
  // *(__m128i *)p = val;
 }
 
-__m128i _mm_shuffle_epi8_emu(__m128i a, __m128i b)
+VERUS_XF __m128i _mm_shuffle_epi8_emu(__m128i a, __m128i b)
 {
 	__m128i result;
 	for (int i = 0; i < 16; i++)
@@ -319,14 +342,14 @@ __m128i _mm_shuffle_epi8_emu(__m128i a, __m128i b)
 }
 
 // portable
-__m128i lazyLengthHash_port(uint64_t keylength, uint64_t length) {
+VERUS_XF __m128i lazyLengthHash_port(uint64_t keylength, uint64_t length) {
 	const __m128i lengthvector = _mm_set_epi64x_emu(keylength, length);
 	const __m128i clprod1 = _mm_clmulepi64_si128_emu(lengthvector, lengthvector, 0x10);
 	return clprod1;
 }
 
 // modulo reduction to 64-bit value. The high 64 bits contain garbage, see precompReduction64
-__m128i precompReduction64_si128_port(__m128i A) {
+VERUS_XF __m128i precompReduction64_si128_port(__m128i A) {
 
 	//const __m128i C = _mm_set_epi64x(1U,(1U<<4)+(1U<<3)+(1U<<1)+(1U<<0)); // C is the irreducible poly. (64,4,3,1,0)
 	const __m128i C = _mm_cvtsi64_si128_emu((1U << 4) + (1U << 3) + (1U << 1) + (1U << 0));
@@ -338,12 +361,12 @@ __m128i precompReduction64_si128_port(__m128i A) {
 	return final;/// WARNING: HIGH 64 BITS SHOULD BE ASSUMED TO CONTAIN GARBAGE
 }
 
-uint64_t precompReduction64_port(__m128i A) {
+VERUS_XF uint64_t precompReduction64_port(__m128i A) {
 	__m128i tmp = precompReduction64_si128_port(A);
 	return _mm_cvtsi128_si64_emu(tmp);
 }
 
-uint8x16_t _mm_aesenc_si128 (uint8x16_t a, uint8x16_t RoundKey)
+VERUS_XF uint8x16_t _mm_aesenc_si128 (uint8x16_t a, uint8x16_t RoundKey)
 {
     return vaesmcq_u8(vaeseq_u8(a, (uint8x16_t){})) ^ RoundKey;
 }
@@ -894,7 +917,7 @@ FORCE_INLINE __m128i verusclmul_repeat_port2_2_t(__m128i *randomsource, const __
 #undef VPRE_B
 #undef VPRE_S
 
-__m128i __verusclmulwithoutreduction64alignedrepeat_port2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, uint16_t * __restrict fixrand, 
+VERUS_XF __m128i __verusclmulwithoutreduction64alignedrepeat_port2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, uint16_t * __restrict fixrand, 
 										uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex)
 {
 	return verusclmul_repeat_port2_2_t<true>(randomsource, buf, keyMask, fixrand, fixrandex, g_prand, g_prandex);
@@ -1096,6 +1119,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		const __m128i *f_end = prand;              /* key word of the last round (round 0) */
 		uint64_t f_rb = 0, f_rm = 0;               /* VERUS_R18: |divisor| and its reciprocal (f_rm 0: use the divide) */
 		uint64_t f_aes = 0;                        /* AES arms executed so far in case 0x14 */
+		__m128i f_hb = acc, f_hs = acc;            /* VERUS_H14: first AES round of pbuf / pbsf, once per 0x14 visit */
 		__m128i f_ok = acc;                        /* 'onekey' of the last round in case 0x18 */
 		/* index = case | rounds << 3, as lsr #58 + bfxil (two instructions in front of the table load) */
 		uint64_t fidx = ((selector >> 58) & ~(uint64_t)7) | ((selector >> 2) & 7);
@@ -1521,7 +1545,14 @@ if (SEL & 2) {
 			if (0) {
 				/* entry stubs; the empty asm keeps each stub a block of its own, so its two settings are not
 				 * moved in front of the case jump */
-#define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); __asm__ volatile(""); goto verus_f14_##r;
+/* SEL bit 2 with bit 0 (VERUS_H14, reviewer 2026-12-24): the branch-free arms' first AES round of pbuf / pbsf, AESMC(AESE(P, 0)),
+				 * once per visit; each arm then starts with AESE(rc[1], hoisted) (AESE xors its two inputs, so the fresh round key
+				 * is the overwritten register and the hoisted value survives). clang already shares most of it (two arms per
+				 * chain copy), this takes the rest: -18.5 instructions per hash (emulator), bit-exact. */
+#define VERUS_H14SET if ((SEL & 1) && (SEL & VERUS_H14)) { \
+					f_hb = vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(_mm_load_si128_emu(pbuf)), vdupq_n_u8(0)))); \
+					f_hs = vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(_mm_load_si128_emu(pbsf)), vdupq_n_u8(0)))); }
+#define VERUS_S14(r) case VERUS_CASEX(0x14, r): f_aes = 0; f_end = prand + (r); VERUS_H14SET __asm__ volatile(""); goto verus_f14_##r;
 				VERUS_S14(7) VERUS_S14(6) VERUS_S14(5) VERUS_S14(4) VERUS_S14(3) VERUS_S14(2) VERUS_S14(1) VERUS_S14(0)
 #undef VERUS_S14
 #define VERUS_S18(r) case VERUS_CASEX(0x18, r): f_end = prand + (r); \
@@ -1543,9 +1574,17 @@ if (SEL & 2) {
 				const __m128i tc = _mm_load_si128_emu((r) & 1 ? pbuf : pbsf); \
 				const __m128i addc = _mm_xor_si128_emu(onekey, tc); \
 				const __m128i clprodc = _mm_clmulepi64_si128_emu(addc, addc, 0x10); \
-				__m128i ta = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
 				const uint64_t roundidx = f_aes << 2; \
-				AES2(onekey, ta, roundidx); \
+				__m128i ta; \
+				if (SEL & VERUS_H14) { \
+					ta = (r) & 1 ? f_hs : f_hb; \
+					onekey = _mm_aesenc_si128(onekey, rc[roundidx]); \
+					onekey = _mm_aesenc_si128(onekey, rc[roundidx + 2]); \
+					ta = _mm_xor_si128_emu(vreinterpretq_s64_u8(vaesmcq_u8(vaeseq_u8(vreinterpretq_u8_s64(rc[roundidx + 1]), vreinterpretq_u8_s64(ta)))), rc[roundidx + 3]); \
+				} else { \
+					ta = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
+					AES2(onekey, ta, roundidx); \
+				} \
 				MIX2_EMU(onekey, ta); \
 				const __m128i aesv = _mm_xor_si128_emu(onekey, ta); \
 				const uint64x2_t m = vdupq_n_u64(0 - bit); \
@@ -2131,6 +2170,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 		out[l] = precompReduction64_port(acc[l]);
 	}
 }
+#if VERUS_GROUP(1)
 template void verusclhash_port2_2_xN<2, 0>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<2, 1>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2195,6 +2235,8 @@ template void verusclhash_port2_2_xN<2, 640>(void **, const unsigned char **, ui
 template void verusclhash_port2_2_xN<2, 643>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 675>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
+#endif
+#if VERUS_GROUP(2)
 /* one lane (single-nonce cores through the same round code, VERUS_SEL1) */
 template void verusclhash_port2_2_xN<1, 128>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #ifdef VERUS_ALL_VARIANTS
@@ -2232,6 +2274,8 @@ template void verusclhash_port2_2_xN<2, 163 | VERUS_V23>(void **, const unsigned
 template void verusclhash_port2_2_xN<2, 227 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 7296 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#if VERUS_GROUP(3)
 /* 2.3 testing aid (VERUS_SEL=7584): 7552 with the branch-free case 0x0c (SEL bit 32) */
 template void verusclhash_port2_2_xN<2, 7328 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aids (2026-11-30): VERUS_SEL=3456 (7552 with the shared dispatch instead of per-case jumps) and
@@ -2253,6 +2297,8 @@ template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void *
 /* 2.3 testing aids (2026-12-01): VERUS_SEL=33561984 / 67116416, 7552 with the case 0x18 remainders from one reciprocal
  * per visit (SEL bit 25: every visit; bit 26: visits with at least two divide arms) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#if VERUS_GROUP(4)
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL=167779712: 33561984 with the reciprocal on the signed dividend (SEL bit 27, SMULH) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2263,16 +2309,32 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_V23RC) | VERUS
 /* testing aids (reviewer, 2026-12-24) on the S8 M2 default 1644174720: VERUS_SEL=1644174722 / 1778392450, the branch-free
  * case 0x18 arms (SEL bit 1) with the remainder from the visit's reciprocal (UMULH / SMULH, bit 27); VERUS_SEL=1644191104
  * / 1644223872, the case 0x0c divide started in front of the case jump in lane 0 / both lanes (bits 14 / 14 + 15) */
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* testing aids (reviewer, 2026-12-24): VERUS_SEL=1778392451 / 1778392458, the M2 default 1778392450 with the branch-free
  * case 0x14 arms (SEL bit 0) / the fused pair jump (bit 3 with the threaded dispatch); VERUS_SEL=167779714, the A75's 7552
  * with the SMULH reciprocal (167779712) and the branch-free case 0x18 arms (bit 1) */
 template void verusclhash_port2_2_xN<2, (7299 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7306 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+/* testing aids (reviewer, 2026-12-24, cheaper branch-free 0x14): VERUS_SEL=1778392455, the S8 M2 default 1778392451 with
+ * case 0x14's first AES round of pbuf / pbsf once per visit (VERUS_H14, SEL bit 2); VERUS_SEL=7553 / 7557, the A75's 7552
+ * with the branch-free case 0x14 arms (bit 0) / and the hoisted first round (bits 0 + 2) */
+template void verusclhash_port2_2_xN<2, (7303 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<2, 7297 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#if VERUS_GROUP(5)
+template void verusclhash_port2_2_xN<2, 7301 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#ifdef VERUS_ALL_VARIANTS   /* dropped 2026-12-24: CI only (phone builds of the S8 ran out of memory) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERUS_R18 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2281,6 +2343,8 @@ template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigne
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */
 template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#if VERUS_GROUP(0)
 /* four lanes (VERUS_X4=1, testing aid for the 64 KB-L1D big cores) */
 template void verusclhash_port2_2_xN<4, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<5, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2292,6 +2356,7 @@ template void verusclhash_port2_2_xN<1, 134272 | VERUS_V23>(void **, const unsig
 #ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<4, 163>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<6, 163>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 #endif
 #endif
 /* BEGIN GENERATED x2fuse (tools/gen_fuse.py; the prand == prandex store order of cases 0x0c / 0x10 / 0x14 / 0x18
@@ -4456,6 +4521,7 @@ NEXT:
 /* END GENERATED x2fuse */
 #endif /* VERUS_X2 */
 
+#if VERUS_PART == 0   /* to the end of the file: the single-nonce functions */
 // hashes 64 bytes only by doing a carryless multiplication and reduction of the repeated 64 byte sequence 16 times, 
 // returning a 64 bit hash value
 uint64_t verusclhash_port2_2(void * random, const unsigned char buf[64], uint64_t keyMask, uint16_t *  __restrict fixrand, uint16_t * __restrict fixrandex,
@@ -4504,3 +4570,4 @@ uint64_t verusclhash_port2_2_nojournal_pre(void * random, const unsigned char bu
     acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(0x10000));
     return precompReduction64_port(acc);
 }
+#endif /* VERUS_PART == 0 */

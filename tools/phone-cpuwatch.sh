@@ -10,6 +10,9 @@
 # "widen" (default) first sets the foreground cpuset to all CPUs ONCE (root) and restores it at the end.
 # MODE may be "widen,cap1794" / "nowiden,cap1794": also cap the fast cores' clock (root; restored at the end).
 # Extra miner options (e.g. --cpu-priority 1) are passed through. Refuses to run while another ccminer runs.
+# SEL check (reviewer 2026-12-24): with VERUS_SEL=N or expectsel=N, every multi-nonce thread must log SEL N ("VerusHash
+# 2.3, K nonces per step (SEL N)", or the 2.2 line); otherwise "SEL CHECK FAILED" and exit 1 before the measurement.
+# expectbuild=SHA (7+ hex) also checks the build stamp termux-install writes after a successful build (ccminer-verus.commit).
 # Options of the form VERUS_NAME=value (VERUS_SEL, VERUS_SEL1, VERUS_LANES, VERUS_PRE1) are set in the miner's
 # environment instead (variant comparisons with one binary). Option bin=NAME runs ccminer-NAME from the newest
 # bench build (~/verus-runs/work-bench-*/bin/, e.g. bin=baseline = the unmodified miner) instead of ~/ccminer.
@@ -45,7 +48,7 @@ case "$CAPMHZ" in *[!0-9]*) echo "bad cap value $CAPMHZ"; exit 2;; esac
  STS="${3:-300}"; shift $(( $# < 3 ? $# : 3 ))
 case "$STS" in ''|*[!0-9]*|0) STS=300;; esac
 case "$MIN" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac
-MOPTS=(); WANTBIN=""
+MOPTS=(); WANTBIN=""; EXPECTSEL=""; EXPECTBUILD=""
 POOL=""; WORKER=""; STUNE=0; LITE=0; THERM=0
 for o in "$@"; do
 	case "$o" in
@@ -69,6 +72,9 @@ for o in "$@"; do
 			esac;;
 		worker=*) case "${o#worker=}" in ''|*[!A-Za-z0-9.]*) echo "bad worker name"; exit 2;; esac; WORKER="${o#worker=}";;
 		bin=*) case "${o#bin=}" in ''|*[!a-z0-9-]*) echo "bad binary name in $o"; exit 2;; esac; WANTBIN="${o#bin=}";;
+		expectsel=*) case "${o#*=}" in ''|*[!0-9]*) echo "bad value in $o"; exit 2;; esac; EXPECTSEL="${o#*=}";;
+		expectbuild=*) case "${o#*=}" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) echo "bad value in $o"; exit 2;; esac
+			case "${o#*=}" in *[!0-9a-f]*) echo "bad value in $o"; exit 2;; esac; EXPECTBUILD="${o#*=}";;
 		*) MOPTS+=("$o");;
 	esac
 done
@@ -332,6 +338,22 @@ if [ "$STUNE" = 1 ]; then
 	echo "$(ts) stune read back: $(timeout 30 "$SU" -c "for kv in $ST_LIST; do f=\${kv%%=*}; [ -e \$f ] && printf '%s ' \$(cat \$f); done" </dev/null 2>/dev/null)"
 fi
 sleep 5
+builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
+	local s="$1.commit"; [ "$(basename "$1")" = ccminer-verus ] || s="$(dirname "$1")/ccminer-verus.commit"
+	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then cut -c1-7 "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
+BF=$(builtfrom "$BIN")
+echo "$(ts) binary $BIN, built from $BF"
+if [ -n "$EXPECTBUILD" ]; then case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") ;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF"; exit 1;; esac; fi
+WANTSEL=${EXPECTSEL:-${VERUS_SEL:-}}
+if [ -n "$WANTSEL" ]; then
+	for i in $(seq 15); do grep -qE 'nonces? per step.*\(SEL [0-9]+\)' "$LOG" && break; sleep 2; done; sleep 2
+	SELL=$(grep -oE 'Verus thread [0-9]+ on cpu [0-9]+: VerusHash 2.3, [2-9] nonces per step \(SEL [0-9]+\)' "$LOG")
+	[ -n "$SELL" ] || SELL=$(grep -oE 'Verus thread [0-9]+ on cpu [0-9]+: [2-9] nonce\(s\) per step.*\(SEL [0-9]+\)' "$LOG")
+	if [ -z "$SELL" ]; then echo "SEL CHECK FAILED: asked for SEL $WANTSEL, no multi-nonce thread logged its SEL"; exit 1; fi
+	BADL=$(echo "$SELL" | grep -v "(SEL $WANTSEL)\$")
+	if [ -n "$BADL" ]; then echo "SEL CHECK FAILED: asked for SEL $WANTSEL:"; echo "$BADL" | head -4; exit 1; fi
+	echo "$(ts) SEL check: $(echo "$SELL" | wc -l) multi-nonce thread(s) run SEL $WANTSEL as asked"
+fi
 echo "$(ts) miner pid $MP, $NCPU threads; $([ $LITE = 1 ] && echo "WATCH_LITE: one light sample every $STS s" || echo "sampling every 10 s, status every $STS s") for $MIN min"
 t_start=$(date +%s); psum=0; pcnt=0; sum=0; cnt=0; tsum=0; tcnt=0; tpeak=0; thr=0; stn=0
 end=$(( $(date +%s) + MIN * 60 )); last=""; changes=0; narrow=0; samples=0; nextst=$(( $(date +%s) + STS ))

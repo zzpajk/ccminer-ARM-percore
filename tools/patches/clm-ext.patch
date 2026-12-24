@@ -1,0 +1,15 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index 06abc51..f889991 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -132,7 +132,9 @@ FORCE_INLINE __m128i _mm_clmulepi64_si128_emu(const __m128i a, const __m128i &b,
+  // uint64x2_t aa = *(uint64x2_t*)&a;
+  // uint64x2_t bb = *(uint64x2_t*)&b;
+   
+- result = (__m128i)vmull_p64(vgetq_lane_u64(a, 1), vgetq_lane_u64(b,0)); 
++ /* CLMEXT test (reviewer 2026-12-24): EXT instead of DUP for the operand, then PMULL2: a[1] * t[1] = a[1] * b[0] */
++ uint64x2_t t_; __asm__("ext %0.16b, %1.16b, %1.16b, #8" : "=w"(t_) : "w"(b));
++ result = (__m128i)vmull_high_p64((poly64x2_t)a, (poly64x2_t)t_);
+ 
+ 	return result;
+ 

@@ -12,6 +12,8 @@
 # Extra miner options (e.g. --cpu-priority 1) are passed through. Refuses to run while another ccminer runs.
 # SEL check (reviewer 2026-12-24): with VERUS_SEL=N or expectsel=N, every multi-nonce thread must log SEL N ("VerusHash
 # 2.3, K nonces per step (SEL N)", or the 2.2 line); otherwise "SEL CHECK FAILED" and exit 1 before the measurement.
+# With VERUS_SEL1=N or expectsel1=N, every single-nonce thread (A53 / A55) must log "single-nonce lane code, SEL N" and
+# every miner thread must have logged which code it runs (Astra round 4, 2026-12-25).
 # expectbuild=SHA (7+ hex) also checks the build stamp termux-install writes after a successful build (ccminer-verus.commit).
 # Options of the form VERUS_NAME=value (VERUS_SEL, VERUS_SEL1, VERUS_LANES, VERUS_PRE1) are set in the miner's
 # environment instead (variant comparisons with one binary). Option bin=NAME runs ccminer-NAME from the newest
@@ -48,7 +50,7 @@ case "$CAPMHZ" in *[!0-9]*) echo "bad cap value $CAPMHZ"; exit 2;; esac
  STS="${3:-300}"; shift $(( $# < 3 ? $# : 3 ))
 case "$STS" in ''|*[!0-9]*|0) STS=300;; esac
 case "$MIN" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac
-MOPTS=(); WANTBIN=""; EXPECTSEL=""; EXPECTBUILD=""
+MOPTS=(); WANTBIN=""; EXPECTSEL=""; EXPECTSEL1=""; EXPECTBUILD=""
 POOL=""; WORKER=""; STUNE=0; LITE=0; THERM=0
 for o in "$@"; do
 	case "$o" in
@@ -73,6 +75,7 @@ for o in "$@"; do
 		worker=*) case "${o#worker=}" in ''|*[!A-Za-z0-9.]*) echo "bad worker name"; exit 2;; esac; WORKER="${o#worker=}";;
 		bin=*) case "${o#bin=}" in ''|*[!a-z0-9-]*) echo "bad binary name in $o"; exit 2;; esac; WANTBIN="${o#bin=}";;
 		expectsel=*) case "${o#*=}" in ''|*[!0-9]*) echo "bad value in $o"; exit 2;; esac; EXPECTSEL="${o#*=}";;
+		expectsel1=*) case "${o#*=}" in ''|*[!0-9]*) echo "bad value in $o"; exit 2;; esac; EXPECTSEL1="${o#*=}";;
 		expectbuild=*) case "${o#*=}" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) echo "bad value in $o"; exit 2;; esac
 			case "${o#*=}" in *[!0-9a-f]*) echo "bad value in $o"; exit 2;; esac; EXPECTBUILD="${o#*=}";;
 		*) MOPTS+=("$o");;
@@ -353,6 +356,21 @@ if [ -n "$WANTSEL" ]; then
 	BADL=$(echo "$SELL" | grep -v "(SEL $WANTSEL)\$")
 	if [ -n "$BADL" ]; then echo "SEL CHECK FAILED: asked for SEL $WANTSEL:"; echo "$BADL" | head -4; exit 1; fi
 	echo "$(ts) SEL check: $(echo "$SELL" | wc -l) multi-nonce thread(s) run SEL $WANTSEL as asked"
+fi
+# the same for the single-nonce threads (the S8's A53s; Astra round 4): with VERUS_SEL1=N or expectsel1=N every one of
+# them must log "single-nonce lane code, SEL N", and every miner thread must have logged its kind (so none is missed)
+WANTSEL1=${EXPECTSEL1:-${VERUS_SEL1:-}}
+if [ -n "$WANTSEL1" ]; then
+	KINDS='Verus thread [0-9]+( on cpu [0-9]+)?: (single-nonce lane code, SEL|VerusHash 2.3, [2-9] nonces per step|[2-9] nonce\(s\) per step)'
+	nthr() { grep -oE "$KINDS" "$LOG" | awk '{print $3}' | tr -d ':' | sort -u | wc -l; }   # threads that logged their kind
+	for i in $(seq 20); do [ "$(nthr)" -ge "$NCPU" ] && break; sleep 2; done
+	ONE=$(grep -oE 'Verus thread [0-9]+( on cpu [0-9]+)?: single-nonce lane code, SEL [0-9]+' "$LOG")
+	if [ -z "$ONE" ]; then echo "SEL CHECK FAILED: asked for single-nonce SEL $WANTSEL1, no single-nonce thread logged its SEL"; exit 1; fi
+	BAD1=$(echo "$ONE" | grep -v "SEL $WANTSEL1\$")
+	if [ -n "$BAD1" ]; then echo "SEL CHECK FAILED: asked for single-nonce SEL $WANTSEL1:"; echo "$BAD1" | head -4; exit 1; fi
+	NK=$(nthr)
+	if [ "$NK" -lt "$NCPU" ]; then echo "SEL CHECK FAILED: only $NK of $NCPU miner threads logged which code they run"; exit 1; fi
+	echo "$(ts) SEL check: $(echo "$ONE" | wc -l) single-nonce thread(s) run SEL $WANTSEL1 as asked ($NK of $NCPU threads logged)"
 fi
 echo "$(ts) miner pid $MP, $NCPU threads; $([ $LITE = 1 ] && echo "WATCH_LITE: one light sample every $STS s" || echo "sampling every 10 s, status every $STS s") for $MIN min"
 t_start=$(date +%s); psum=0; pcnt=0; sum=0; cnt=0; tsum=0; tcnt=0; tpeak=0; thr=0; stn=0

@@ -22,6 +22,9 @@
 #            | geom: L1 data cache of each listed cpu (ways, KB per way, physical or virtual page bits), measured by
 #            tests/l1geom.c as root. "sels" is the fork commit to build it from. It takes seconds and counts only its
 #            own thread's refills, so it is the one mode that also runs next to a working miner.
+#            | jump: tests/m2jump.c as root on each listed cpu: cycles and branch misses per case jump with 8, 14, 16,
+#            17, 18, 22 and 32 targets per jump (Astra round 4). "sels" is the fork commit to build it from, "seconds"
+#            the number of passes. No miner may run (refused like the other modes).
 #            | picks: KEYPICK's own startup probe, many times (needs bin=NAME built with tools/patches/keypick-log.patch):
 #            starts=N (default 20) miner starts with a thread on every listed cpu, each start only until all its A53
 #            workers have picked, "seconds" pause in between; sels = kN, taken in turn. The patched miner lists every
@@ -42,7 +45,8 @@
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
 #   SEL check (reviewer 2026-12-24, after 0119/0120 ran an old binary that took an unknown SEL as its default): every run
 #   compares the SEL the miner logs ("VerusHash 2.3, N nonces per step (SEL X)", else the first "Verus thread" line)
-#   with the SEL asked for: a number in sels, bin:NAME:N, or expectsel=N (for "default" / bin:NAME runs). A mismatch,
+#   with the SEL asked for: a number in sels, sN (VERUS_SEL1=N: the "single-nonce lane code, SEL N" line), bin:NAME:N,
+#   or expectsel=N (for "default" / bin:NAME runs; on an A53 / A55 core the single-nonce line counts). A mismatch,
 #   or no SEL in the log, prints "SEL CHECK FAILED" and ends the job with exit 1. expectbuild=SHA (7+ hex) also checks
 #   the build stamp termux-install writes after a successful build (ccminer-verus.commit; side builds: none, "unknown"). Each run prints "binary: PATH, built from SHA".
 # "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
@@ -56,7 +60,7 @@ set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid|place|geom|picks) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place, geom or picks"; exit 2;; esac
+case "$MODE" in stat|record|both|full|ablate|tid|place|geom|jump|picks) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place, geom, jump or picks"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1,bin:verus-pgo23"; exit 2;; esac
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
@@ -66,11 +70,15 @@ EXPECTSEL=""; EXPECTBUILD=""
 builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
 	local s="$1.commit"   # side builds (verus-sidebuild.sh): ccminer-NAME.commit holds COMMIT[+PATCH...]
 	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then sed -E 's/^([0-9a-f]{7})[0-9a-f]*/\1/' "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
-selcheck() { # want log label: 0 if the miner runs SEL want (or nothing is asked)
-	local want=$1 got
+selcheck() { # want log label [one]: 0 if the miner runs SEL want (or nothing is asked); one: a VERUS_SEL1 run, only the single-nonce line counts
+	local want=$1 got=""
 	[ -n "$want" ] || return 0
-	got=$(grep -m1 -oE 'VerusHash 2.3, [0-9]+ nonces? per step \(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
-	[ -n "$got" ] || got=$(grep -m1 -oE 'Verus thread .*\(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	if [ "${4:-}" != one ]; then
+		got=$(grep -m1 -oE 'VerusHash 2.3, [0-9]+ nonces? per step \(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+		[ -n "$got" ] || got=$(grep -m1 -oE 'Verus thread .*[2-9] nonce\(s\) per step.*\(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	fi
+	# single-nonce cores (A53, A55): "Verus thread N[ on cpu C]: single-nonce lane code, SEL X" (Astra round 4: check them too)
+	[ -n "$got" ] || got=$(grep -m1 -oE 'single-nonce lane code, SEL [0-9]+' "$2" | grep -oE '[0-9]+$')
 	if [ "$got" = "$want" ]; then echo "  SEL check: $3 runs SEL $got as asked"; return 0; fi
 	echo "SEL CHECK FAILED: $3 asked for SEL $want, the miner runs ${got:-no logged SEL}"; return 1; }
 SU=""
@@ -136,6 +144,18 @@ if [ "$MODE" = geom ]; then
 	echo "device tree: $(asroot 10 'for d in /proc/device-tree/cpus/cpu@*; do for f in $d/d-cache-*; do [ -e $f ] && echo $f $(od -An -tx1 $f); done; done' 2>/dev/null | tr '\n' ';')"
 	asroot 300 "$G/l1geom $(echo "$CPUS" | tr ',' ' ')"; rc=$?
 	rm -rf "$G"; echo "$(ts) done"; exit $rc
+fi
+
+if [ "$MODE" = jump ]; then
+	# no miner here (unlike geom): it shares the cluster's clock and caches
+	G="$HOME/verus-runs/jump"; rm -rf "$G"; mkdir -p "$G"
+	git -C "$HOME/verus-runs/fork.git" show "$SELS:tests/m2jump.c" > "$G/m2jump.c" || { echo "cannot read tests/m2jump.c of $SELS"; exit 1; }
+	clang -O2 "$G/m2jump.c" -o "$G/m2jump" || { echo "m2jump build failed"; exit 1; }
+	for i in $(seq "$SEC"); do
+		echo "$(ts) pass $i of $SEC, clocks: $(for c in $(echo "$CPUS" | tr ',' ' '); do printf 'cpu%s %s MHz ' $c $(( $(cat $C/cpu$c/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )); done)"
+		asroot 600 "$G/m2jump $(echo "$CPUS" | tr ',' ' ')" || { rc=$?; rm -rf "$G"; exit $rc; }
+	done
+	rm -rf "$G"; echo "$(ts) done"; exit 0
 fi
 
 if [ "$MODE" = ablate ]; then
@@ -394,10 +414,10 @@ for cpu in $(echo "$CPUS" | tr ',' ' '); do
 		kill -0 "$MP" 2>/dev/null || { echo "$(ts) miner did not start on cpu$cpu:"; tail -5 "$LOG"; MP=""; continue; }
 		echo
 		BF=$(builtfrom "$RB"); WANT=""
-		case "$sel" in [0-9]*) WANT=$sel;; bin:*:*) WANT=$BSEL;; x3[0-9]*) WANT=${sel#x3};; default|bin:*) WANT=$EXPECTSEL;; esac
+		ONE=""; case "$sel" in [0-9]*) WANT=$sel;; bin:*:*) WANT=$BSEL;; x3[0-9]*) WANT=${sel#x3};; s[0-9]*) WANT=${sel#s}; ONE=one;; default|bin:*) WANT=$EXPECTSEL;; esac
 		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); binary $RB, built from $BF; clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
 		grep -E 'VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr' "$LOG" | sed -E 's/^.*(VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr)/  \1/'
-		if ! selcheck "$WANT" "$LOG" "cpu$cpu $sel" || { [ -n "$EXPECTBUILD" ] && case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") false;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF";; esac; }; then
+		if ! selcheck "$WANT" "$LOG" "cpu$cpu $sel" $ONE || { [ -n "$EXPECTBUILD" ] && case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") false;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF";; esac; }; then
 			kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; echo "$(ts) stopped: wrong binary or SEL"; exit 1; fi
 		case "$MODE" in stat|both)
 			P1MHZ=0; stat_pass "counters, pass 1" "$EV1" | tee "$TMPD/pass1.txt"

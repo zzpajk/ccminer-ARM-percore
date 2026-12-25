@@ -974,6 +974,7 @@ FORCE_INLINE uint64_t verus_fold_index(uint64_t selector)
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
+typedef uint32_t __attribute__((may_alias)) verus_u32_alias;
 /* (int32_t)(n % d) as verus_rem_rcp, from SMULH on the signed n: q is the truncated quotient or one toward -inf;
  * subtract b when r >= b (n >= 0) or r > 0 (n < 0) */
 FORCE_INLINE uint32_t verus_rem_srcp(int64_t n, uint64_t b, uint64_t m)
@@ -1055,15 +1056,23 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 		 *   the positions from it. fixrand must then hold 32 * 8 bytes; fixrandex is not used.
 		 * - pbsf = pbuf -/+ 1 is index (selector & 3) ^ 1 of the same four words
 		 * - with fold, the jump index is two instructions (lsr #58 + bfxil) */
+		/* SEL bit 16 (65536) without goto / lean, "j32" (Astra round 4, 2026-12-25): the journal holds the round's two
+		 * key positions as two 32-bit words side by side, so the restore (verus_fixkey_pristine_j32) loads a round's
+		 * pair with one LDP and uses the positions as they are; the 16-bit journal needs shifts and masks there.
+		 * fixrand must hold 32 * 8 bytes; fixrandex is not used. */
+		constexpr bool J32 = (SEL & 65536) && !(SEL & (2048 | 8192));
 		if (SEL & 8192) {
 		} else if ((SEL & 2048) && !(SEL & 131072)) {
 			*(verus_u64_alias *)(fixrand + 4 * i) = selector;
+		} else if (J32) {
+			verus_u32_alias *j32 = (verus_u32_alias *)fixrand + 2 * i;
+			j32[0] = (uint32_t)((selector >> 5) & keyMask); j32[1] = (uint32_t)((selector >> 32) & keyMask);
 		} else {
 		fixrand[i]  = (uint16_t) ((selector >> 5) & keyMask);
 		fixrandex[i] = (uint16_t) ((selector >>32) & keyMask);
 		}
-		__m128i *prand = (SEL & 8192) ? xprand : randomsource + ((SEL & 2048) ? ((selector >> 5) & keyMask) : (uint64_t)fixrand[i]);
-		__m128i *prandex = (SEL & 8192) ? xprandex : randomsource + ((SEL & 2048) ? ((selector >> 32) & keyMask) : (uint64_t)fixrandex[i]);
+		__m128i *prand = (SEL & 8192) ? xprand : randomsource + (((SEL & 2048) || J32) ? ((selector >> 5) & keyMask) : (uint64_t)fixrand[i]);
+		__m128i *prandex = (SEL & 8192) ? xprandex : randomsource + (((SEL & 2048) || J32) ? ((selector >> 32) & keyMask) : (uint64_t)fixrandex[i]);
 		/* 2.3: the values this round stores, handed to the step in registers instead of reloaded (bit-exact:
 		 * when prand == prandex the step's *prand ^ *prandex is 0, see verus_v23_step_r) */
 		__m128i v23_pr = _mm_setzero_si128(), v23_px = _mm_setzero_si128();
@@ -2290,6 +2299,12 @@ template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(
 /* 2.3 testing aid: VERUS_SEL=14687616 (7552 with every small M2 change together: 0x0c load hoist, FMOV 0x0c and 0x18) */
 template void verusclhash_port2_2_xN<2, (7296 | 2097152 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* 2.3 testing aid (Astra round 4, 2026-12-25): VERUS_SEL1=328832 / 459904, the A53's 263296 with the 32-bit journal
+ * (SEL bit 16, j32); bit 17 picks the restore code only (verus_x2.h), so both run this one clhash. Dropped the same day
+ * (flat on the S8 A53, verus_clhash.h), so only with VERUS_ALL_VARIANTS */
+#ifdef VERUS_ALL_VARIANTS
+template void verusclhash_port2_2_xN<1, 1152 | 65536 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 /* 2.3 testing aid (2026-12-01): VERUS_SEL=16784768 / VERUS_SEL1=17040512, the M2 7552 and the A53 263296 with the
  * first AES round of the buffer words taken from the row table (SEL bit 24, VERUS_V23AT) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

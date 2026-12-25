@@ -370,6 +370,16 @@ static int verus_selmap(int cpu)
 }
 #endif
 
+/* VERUS_SEL as a number the dispatch knows, else -1. Read through a function-local static const (thread-safe
+ * initialisation): before 2026-12-24 a worker starting together with another could take the per-core default
+ * (s8-4e4f34 0134, s8-e22501 0199: one M2 worker ran 7552 while VERUS_SEL asked for 1778392455). */
+static int verus_sel_env()
+{
+	const char *e = getenv("VERUS_SEL");
+	if (e && e[0]) { char *end; long x = strtol(e, &end, 10); if (!*end && verus_sel_ok(x)) return (int)x; }
+	return -1;
+}
+
 static int verus_sel_for_cpu(int cpu)
 {
 	int sel = VERUS_SEL_DEFAULT;
@@ -428,9 +438,7 @@ static int verus_sel_for_cpu(int cpu)
 #ifdef VERUS_PERCORE3
 	sel |= 4;   /* x2percore3: also the fully branch-free case 0x14 on every out-of-order core */
 #endif
-	static int env = -2;
-	if (env == -2) { const char *e = getenv("VERUS_SEL"); env = -1;
-		if (e && e[0]) { char *end; long x = strtol(e, &end, 10); if (!*end && verus_sel_ok(x)) env = (int)x; } }
+	static const int env = verus_sel_env();   /* C++11: initialised once, thread-safe (workers start together) */
 	if (env >= 0) sel = env;
 	if (cpu >= 0 && cpu < 1024) { const int m = verus_selmap(cpu); if (m >= 0) sel = m; }
 #ifndef VERUS_PRISTINE
@@ -507,12 +515,15 @@ static inline bool verus_x3()
  * 1260 -> 1340, M5 1270 -> 1305); S10 (A75 + M4) 5.82 -> 5.71, so not there. Decided once per thread. */
 static inline bool verus_x4()
 {
-	static int env = -2;
-	static unsigned long long mask = 0;   /* VERUS_X4=0x..: four lanes only on these CPUs (per-cluster tests) */
-	if (env == -2) { const char *e = getenv("VERUS_X4"); env = (e && (e[0] == '0' || e[0] == '1') && !e[1]) ? e[0] - '0' : -1;
-		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; mask = strtoull(e + 2, &end, 16); if (!*end) env = 2; }
-		if (env == 1) applog(LOG_INFO, "VERUS_X4=1: four nonces per step on the 2.3 SEL 7552 / 2467 / 419 cores");
-		if (env == 2) applog(LOG_INFO, "VERUS_X4=0x%llx: four nonces per step on those CPUs only (2.3 SEL 7552 / 2467 / 419)", mask); }
+	struct x4_t { int env; unsigned long long mask; };   /* env -1 unset, 0 / 1, 2 = only the CPUs in mask */
+	static const x4_t x4 = [] {
+		x4_t r = { -1, 0 }; const char *e = getenv("VERUS_X4");
+		if (e && (e[0] == '0' || e[0] == '1') && !e[1]) r.env = e[0] - '0';
+		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; unsigned long long m = strtoull(e + 2, &end, 16); if (!*end) { r.mask = m; r.env = 2; } }
+		if (r.env == 1) applog(LOG_INFO, "VERUS_X4=1: four nonces per step on the 2.3 SEL 7552 / 2467 / 419 cores");
+		if (r.env == 2) applog(LOG_INFO, "VERUS_X4=0x%llx: four nonces per step on those CPUs only (2.3 SEL 7552 / 2467 / 419)", r.mask);
+		return r; }();   /* C++11: initialised once, thread-safe (workers start together) */
+	const int env = x4.env; const unsigned long long mask = x4.mask;
 	if (env == 0 || env == 1) return env == 1;
 	static __thread int t = -1;
 	if (t < 0) {

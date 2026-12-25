@@ -1,0 +1,22 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index 06abc51..abf7554 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -2009,7 +2009,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
+ 		VERUS_TH_BODY(P, l, 37, AFTER) VERUS_TH_BODY(P, l, 45, AFTER) VERUS_TH_BODY(P, l, 53, AFTER) VERUS_TH_BODY(P, l, 61, AFTER) \
+ 		VERUS_TH_BODY(P, l, 6, AFTER) VERUS_TH_BODY(P, l, 14, AFTER) VERUS_TH_BODY(P, l, 22, AFTER) VERUS_TH_BODY(P, l, 30, AFTER) \
+ 		VERUS_TH_BODY(P, l, 38, AFTER) VERUS_TH_BODY(P, l, 46, AFTER) VERUS_TH_BODY(P, l, 54, AFTER) VERUS_TH_BODY(P, l, 62, AFTER)
+-		static const void *const tab_a[64] = {
++		alignas(64) static const void *const tab_a[64] = {   /* TABALIGN test: 64-byte aligned dispatch tables */
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_5,  &&verus_ta_6,  &&verus_ta_7,
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_13, &&verus_ta_14, &&verus_ta_7,
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_21, &&verus_ta_22, &&verus_ta_7,
+@@ -2018,7 +2018,7 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_45, &&verus_ta_46, &&verus_ta_7,
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_53, &&verus_ta_54, &&verus_ta_7,
+ 			&&verus_ta_0, &&verus_ta_1, &&verus_ta_2, &&verus_ta_3, &&verus_ta_4, &&verus_ta_61, &&verus_ta_62, &&verus_ta_7 };
+-		static const void *const tab_b[64] = {
++		alignas(64) static const void *const tab_b[64] = {
+ 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_5,  &&verus_tb_6,  &&verus_tb_7,
+ 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_13, &&verus_tb_14, &&verus_tb_7,
+ 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_21, &&verus_tb_22, &&verus_tb_7,

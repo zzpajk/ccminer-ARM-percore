@@ -1,0 +1,15 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index 06abc51..5f011f3 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -132,7 +132,9 @@ FORCE_INLINE __m128i _mm_clmulepi64_si128_emu(const __m128i a, const __m128i &b,
+  // uint64x2_t aa = *(uint64x2_t*)&a;
+  // uint64x2_t bb = *(uint64x2_t*)&b;
+   
+- result = (__m128i)vmull_p64(vgetq_lane_u64(a, 1), vgetq_lane_u64(b,0)); 
++ /* CLMMOV test (reviewer 2026-12-24): a[1] moved to a D register (MOV d, v.d[1]), then PMULL on the low halves: a[1] * b[0] */
++ uint64x2_t t_; __asm__("mov %d0, %1.d[1]" : "=w"(t_) : "w"(a));
++ result = (__m128i)vmull_p64(vgetq_lane_u64(t_, 0), vgetq_lane_u64(b, 0));
+ 
+ 	return result;
+ 

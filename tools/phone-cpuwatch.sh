@@ -339,8 +339,8 @@ if [ "$STUNE" = 1 ]; then
 fi
 sleep 5
 builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
-	local s="$1.commit"; [ "$(basename "$1")" = ccminer-verus ] || s="$(dirname "$1")/ccminer-verus.commit"
-	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then cut -c1-7 "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
+	local s="$1.commit"   # side builds (verus-sidebuild.sh): ccminer-NAME.commit holds COMMIT[+PATCH...]
+	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then sed -E 's/^([0-9a-f]{7})[0-9a-f]*/\1/' "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
 BF=$(builtfrom "$BIN")
 echo "$(ts) binary $BIN, built from $BF"
 if [ -n "$EXPECTBUILD" ]; then case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") ;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF"; exit 1;; esac; fi

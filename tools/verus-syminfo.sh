@@ -43,5 +43,9 @@ for B in "$@"; do
 	done
 	for m in $INNER; do detail "verusclhash_port2_2_xN<${m%,*}, ${m#*,}>"; done
 	detail 'verus_full_check'
+	# threaded dispatch tables of the S8 M2 forms 1778392450 / 1778392451 / 1778392455 (TABALIGN / TABSWAP tests, 2026-12-24)
+	echo "  M2 dispatch tables (address, offset in the 64-byte line, 4 KB page offset):"
+	grep -E 'xN<2, (705698946|705698947|705698951)>.*::tab_[ab]$' "$T" | sort | while read -r a _ _ rest; do
+		printf '    %s %s line+%d page+0x%03x\n' "$a" "$(echo "$rest" | grep -oE 'xN<2, [0-9]+>|tab_[ab]$' | tr '\n' ' ')" $((16#$a % 64)) $((16#$a % 4096)); done
 	rm -f "$T"
 done

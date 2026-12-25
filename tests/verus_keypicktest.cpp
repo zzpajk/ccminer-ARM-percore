@@ -4,7 +4,7 @@
  * restart, so the probe is cut short and has to start again. Usage: keypicktest [WORKS] (-DVERUS_TEST_V23: 2.3).
  * Environment VERUS_KEYPICK is taken as it is (0 = off, the normal stack placement). Unset, it checks the default of a
  * core type: KT_PART=d03 (Cortex-A53) must pick in a phone with Mongoose M1/M2 big cores (the S8), any other part
- * (d05 = Cortex-A55) must not, and neither must an A53 next to other big cores (KT_BIG=0).
+ * (d05 = Cortex-A55) must not, and neither must an A53 next to other big cores (KT_BIG=0). pack = one block, no pick.
  * The probe scans with Htarg = 0, which a hash with a zero top word still passes. Nothing it finds may reach the live
  * work: zero_hash() runs a work whose nonce ZERO_NONCE has such a hash (found by a search over 2^32 hashes) as a share,
  * as a share above the pool target, and with a new job arriving at that very hash. Built with
@@ -16,9 +16,11 @@
 bool opt_benchmark = false, opt_submit_low = false;
 volatile unsigned long verus_not_sent = 0, verus_mismatch = 0;
 static struct work_restart wr[1]; struct work_restart *work_restart = wr;
-static int g_picked = 0, g_restart_on_hit = 0; static uint32_t g_hash[8];
+static int g_picked = 0, g_packed = 0, g_restart_on_hit = 0; static uint32_t g_hash[8];
 extern "C" {
-void applog(int, const char *f, ...) { if (strstr(f, "VERUS_KEYPICK: thread %d on cpu")) { g_picked++; va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); } }
+void applog(int, const char *f, ...) {
+	if (!strcmp(f, "VERUS_KEYPICK: thread %d: %s")) { va_list a; va_start(a, f); (void)va_arg(a, int); if (!strcmp(va_arg(a, const char *), "one packed block, no picking")) g_packed++; va_end(a); }
+	if (strstr(f, "VERUS_KEYPICK: thread %d on cpu")) { g_picked++; va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); } }
 void gpulog(int, int, const char *, ...) {}
 void bn_store_hash_target_ratio(uint32_t *h, uint32_t *, struct work *, int) { memcpy(g_hash, h, 32); if (g_restart_on_hit) wr[0].restart = 1; }
 }
@@ -137,6 +139,7 @@ int main(int argc, char **argv)
 		pthread_join(t, NULL); bad += z.bad;
 	}
 	if (g_picked != (on ? 4 : 0)) { bad++; printf("  places chosen: %d\n", g_picked); }
+	if (g_packed != (e && !strcmp(e, "pack") ? 4 : 0)) { bad++; printf("  packed blocks: %d\n", g_packed); }
 	if (verus_mismatch || !found) bad++;
 	printf(KT_NAME " VERUS_KEYPICK=%s: %d shares, %ld reference hashes, %ld failures -> %s\n", mode, found, hashes, bad, bad ? "FAIL" : "PASS");
 	return bad ? 1 : 0;

@@ -18,13 +18,13 @@ VerusHash 2.3, measured on our own phones (all 8 cores, 20-minute runs, mean aft
 
 | Phone | Chip | VerusHash 2.3 |
 |---|---|---|
-| Galaxy S8 | Exynos 8895 | 5.36 MH/s |
+| Galaxy S8 | Exynos 8895 | 5.56 MH/s |
 | Galaxy S9 | Exynos 9810 | 5.63 MH/s |
 | Galaxy S10 | Exynos 9820 | 5.85 MH/s |
 | Galaxy S20 | Exynos 990 | 6.50 MH/s |
 
-The S10 and S20 also held their speed in 3-hour runs (5.84 and 6.33 MH/s). 2.3 does more work per hash
-than 2.2, so every phone is 10 to 16% slower than on 2.2. The unmodified miner has no 2.3, so
+The S8 was measured again on 2026-12-25 with the current code (30-minute runs). The S10 and S20 also held their speed in 3-hour runs (5.84 and 6.33 MH/s). 2.3 does more work per hash
+than 2.2, so every phone is about 10 to 16% slower than on 2.2. The unmodified miner has no 2.3, so
 there is no "before" column yet.
 
 <details>
@@ -193,7 +193,7 @@ fastest on it.
 |---|---|---|---|---|
 | Cortex-A53 | S8 small cores | fold + batched restore (263296) | 1 | same |
 | Cortex-A55 | S9, S10, S20 small cores | lean + batched restore (396416) | 1 | same |
-| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 | + shared divide (33561984) |
+| Mongoose M1/M2 | S8 big cores | threaded (7552) | 2 | + shared divide, no coin-toss jumps (1778392455) |
 | Mongoose M3 / M5 | S9, S20 big cores | lean (2467) | 3 | 4 hashes per step |
 | Mongoose M4 | S10 big cores | standard (419) | 3 | same |
 | Cortex-A75 | S10 middle cores | threaded (7552) | 2 | same |
@@ -216,6 +216,8 @@ What the names mean:
 - **Batched restore:** puts the key back four rounds at a time, which suits the small in-order cores.
 - **Shared divide (2.3, S8 big cores):** one of the eight kinds of work divides by a number; the S8's big
   cores compute its reciprocal once and reuse it, which is faster than dividing every time.
+- **No coin-toss jumps (2.3, S8 big cores):** two of the eight kinds of work choose between two paths at
+  random; the S8's big cores compute both and keep the right one, so there is nothing to guess wrong.
 - **4 hashes per step (2.3):** on 2.3 the S9's and S20's big cores measured faster with a fourth hash in
   flight; on 2.2 three stays best.
 

@@ -335,9 +335,9 @@ static void verus_scan_cpuinfo()
 static inline bool verus_sel_ok(long x)
 {
 #ifndef VERUS_ALL_VARIANTS
-	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 3456 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720;   /* 16784768: 7552 + AES row table; 2465 / 417 / 7584 / 3456 / 2104704 / 4201856 / 12590464 / 14687616: 2.3 testing aids */
+	return x == 384 || x == 419 || x == 483 || x == 7552 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 3456 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 1778392450 || x == 1778392451 || x == 167779714 || x == 1778392455 || x == 7553 || x == 7557;   /* 16784768: 7552 + AES row table; 2465 / 417 / 7584 / 3456 / 2104704 / 4201856 / 12590464 / 14687616: 2.3 testing aids */
 #endif
-	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 3456 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
+	return x == 3520 || x == 2467 || x == 2465 || x == 417 || x == 7584 || x == 2104704 || x == 4201856 || x == 12590464 || x == 14687616 || x == 16784768 || x == 33561984 || x == 67116416 || x == 167779712 || x == 301997440 || x == 570432896 || x == 1644174720 || x == 1644174722 || x == 1778392450 || x == 1644191104 || x == 1644223872 || x == 1778392451 || x == 1778392458 || x == 167779714 || x == 1778392455 || x == 7553 || x == 7557 || x == 3456 || x == 3491 || x == 0 || x == 1 || x == 2 || x == 3 || x == 4 || x == 5 || x == 7 || x == 8 || x == 9 || x == 11 || x == 16 || x == 32 || x == 48 || x == 19 || x == 35 || x == 51 || x == 64 || x == 67 || x == 99 || x == 39 || x == 128 || x == 131 || x == 163 || x == 227 || x == 256 || x == 259 || x == 291 || x == 355 || x == 384 || x == 387 || x == 419 || x == 483 || x == 512 || x == 515 || x == 547 || x == 640 || x == 643 || x == 675 || x == 768 || x == 771 || x == 803 || x == 896 || x == 899 || x == 931 || x == 1408 || x == 1411 || x == 1443 || x == 2432 || x == 3456 || x == 5504 || x == 7552 || x == 11648 || x == 28032 || x == 44416 || x == 77184 || x == 93568 || x == 109952 || x == 265600 || x == 134528 || x == 396672;
 }
 
 #ifdef VERUS_PERCORE
@@ -369,6 +369,16 @@ static int verus_selmap(int cpu)
 	return -1;
 }
 #endif
+
+/* VERUS_SEL as a number the dispatch knows, else -1. Read through a function-local static const (thread-safe
+ * initialisation): before 2026-12-24 a worker starting together with another could take the per-core default
+ * (s8-4e4f34 0134, s8-e22501 0199: one M2 worker ran 7552 while VERUS_SEL asked for 1778392455). */
+static int verus_sel_env()
+{
+	const char *e = getenv("VERUS_SEL");
+	if (e && e[0]) { char *end; long x = strtol(e, &end, 10); if (!*end && verus_sel_ok(x)) return (int)x; }
+	return -1;
+}
 
 static int verus_sel_for_cpu(int cpu)
 {
@@ -428,9 +438,7 @@ static int verus_sel_for_cpu(int cpu)
 #ifdef VERUS_PERCORE3
 	sel |= 4;   /* x2percore3: also the fully branch-free case 0x14 on every out-of-order core */
 #endif
-	static int env = -2;
-	if (env == -2) { const char *e = getenv("VERUS_SEL"); env = -1;
-		if (e && e[0]) { char *end; long x = strtol(e, &end, 10); if (!*end && verus_sel_ok(x)) env = (int)x; } }
+	static const int env = verus_sel_env();   /* C++11: initialised once, thread-safe (workers start together) */
 	if (env >= 0) sel = env;
 	if (cpu >= 0 && cpu < 1024) { const int m = verus_selmap(cpu); if (m >= 0) sel = m; }
 #ifndef VERUS_PRISTINE
@@ -460,7 +468,24 @@ static int verus_sel_for_cpu(int cpu)
  * s8-e22501 CPU 4 (0123): 2515.9 -> 2501.9 cycles per hash (-0.56%, all four pairs), 920.2 -> 925.4 kH/s. Eight
  * workers, 20 min: s8-4e4f34 5437.3 -> 5478.5 kH/s (+0.8%), s8-9b3502 5325.0 -> 5352.9 (+0.5%). The A53 form
  * (VERUS_SEL1=1074005120) was flat over 16 passes (0124, 0125) and is not used.
- * VERUS_SEL=570432896 / 33561984 run the previous M2 defaults. */
+ * Since 2026-12-24 also with the case 0x18 inner arms branch-free, the divide arm's remainder from the visit's reciprocal
+ * with SMULH (SEL bits 1 + 27, 1778392450; reviewer idea 2 of the stage profile). s8-4e4f34 CPU 4 (0113, 8 runs per
+ * form): 2506.3 -> 2475.5 cycles per hash (-1.23%, every run), mispredicts 51.2 -> 43.0, +154 instructions per hash,
+ * 921.4 -> 932.2 kH/s (the UMULH form 1644174722 was +0.98% cycles). Eight workers, 30 min, mirrored ABBA:
+ * s8-4e4f34 (2314 MHz throughout) 5497.8 -> 5541.5 kH/s (+0.8%, M2 threads +1.2%, ~0.9 C cooler); s8-9b3502 (switching
+ * 2314 / 2158 MHz) 5381.4 -> 5435.6 (+1.0%, M2 kH/s per MHz +1.2%, same temperature, M2 mean clock 2253 -> 2261).
+ * Since 2026-12-24 (evening) also with the case 0x14 inner arms branch-free (SEL bit 0, 1778392451; reviewer round 2).
+ * s8-4e4f34 CPU 4 (0122, 8 runs per form): 2481.4 -> 2461.1 cycles per hash (-0.82%, every run), mispredicts 43.5 -> 34.1,
+ * +234 instructions per hash. Eight workers, 30 min, mirrored ABBA: s8-4e4f34 (2314 MHz throughout) 5534.5 -> 5565.6 kH/s
+ * (+0.56%, M2 threads +0.8%, no hotter); s8-9b3502 (switching 2314 / 2158 MHz) 5391.7 -> 5430.1 (+0.71%, M2 threads +1.1%,
+ * M2 mean clock 2240 -> 2243, same temperature).
+ * Since 2026-12-25 also with case 0x14's first AES round of pbuf / pbsf once per visit (SEL bit 2, 1778392455; reviewer
+ * round 3): -18.5 instructions per hash (emulator). Single core, 8 runs per form: s8-4e4f34 (0130) 2465.9 -> 2439.1 cycles
+ * per hash (-1.09%), s8-e22501 (0194) 2465.2 -> 2439.6 (-1.04%), every run; L1d misses 4.3 -> 2.1 too. Eight workers,
+ * 30 min, three mirrored pairs per phone: s8-4e4f34 (2314 MHz throughout) 5563.6 -> 5601.3 kH/s (+0.68%, M2 threads
+ * +1.1%, ~1.5 C cooler on mngs); s8-e22501 5492.1 -> 5551.3 (+1.08%, M2 threads +1.6%, M2 kH/s per MHz +1.1%, same
+ * temperature). Every run of the new form above every control run.
+ * VERUS_SEL=1778392451 / 1778392450 / 1644174720 / 570432896 / 33561984 run the previous M2 defaults. */
 static inline bool verus_m2_rcp18()
 {
 	static __thread int t = -1;
@@ -496,12 +521,15 @@ static inline bool verus_x3()
  * 1260 -> 1340, M5 1270 -> 1305); S10 (A75 + M4) 5.82 -> 5.71, so not there. Decided once per thread. */
 static inline bool verus_x4()
 {
-	static int env = -2;
-	static unsigned long long mask = 0;   /* VERUS_X4=0x..: four lanes only on these CPUs (per-cluster tests) */
-	if (env == -2) { const char *e = getenv("VERUS_X4"); env = (e && (e[0] == '0' || e[0] == '1') && !e[1]) ? e[0] - '0' : -1;
-		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; mask = strtoull(e + 2, &end, 16); if (!*end) env = 2; }
-		if (env == 1) applog(LOG_INFO, "VERUS_X4=1: four nonces per step on the 2.3 SEL 7552 / 2467 / 419 cores");
-		if (env == 2) applog(LOG_INFO, "VERUS_X4=0x%llx: four nonces per step on those CPUs only (2.3 SEL 7552 / 2467 / 419)", mask); }
+	struct x4_t { int env; unsigned long long mask; };   /* env -1 unset, 0 / 1, 2 = only the CPUs in mask */
+	static const x4_t x4 = [] {
+		x4_t r = { -1, 0 }; const char *e = getenv("VERUS_X4");
+		if (e && (e[0] == '0' || e[0] == '1') && !e[1]) r.env = e[0] - '0';
+		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; unsigned long long m = strtoull(e + 2, &end, 16); if (!*end) { r.mask = m; r.env = 2; } }
+		if (r.env == 1) applog(LOG_INFO, "VERUS_X4=1: four nonces per step on the 2.3 SEL 7552 / 2467 / 419 cores");
+		if (r.env == 2) applog(LOG_INFO, "VERUS_X4=0x%llx: four nonces per step on those CPUs only (2.3 SEL 7552 / 2467 / 419)", r.mask);
+		return r; }();   /* C++11: initialised once, thread-safe (workers start together) */
+	const int env = x4.env; const unsigned long long mask = x4.mask;
 	if (env == 0 || env == 1) return env == 1;
 	static __thread int t = -1;
 	if (t < 0) {
@@ -669,9 +697,11 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 /* VERUS_KEYPICK=N (2-32 blocks; 1 = 12; 0 = off), one-lane cores (Cortex-A53 / A55) only. Unset: 12 blocks on the
  * S8's Cortex-A53 (an A53 in a phone whose big cores are Mongoose M1/M2), off on every other core. Default there since
  * 2026-12-23: eight-worker 20-minute runs on two S8s (s8-4e4f34 0075-0082, s8-9b3502 0070-0077), A53 total +0.53% /
- * +0.65%, every run with it ahead of every run without. Other phones' A53s and the A55 are not measured. A run with
- * VERUS_BUFOFF places its own buffer, so there the default is off.
- * The L1 data cache of those cores is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
+ * +0.65%, every run with it ahead of every run without. Other phones' A53s are not measured. Off on the A55: its L1
+ * (S10: also 32 KB, 4-way) picks the set by a VIRTUAL page-number bit, so physical pages do not matter there
+ * (tests/l1geom.c; S10, 16 starts: 0.32-0.33 misses per hash with and without, speed +0.07%; 2026-12-23, S20 not
+ * tested). A run with VERUS_BUFOFF places its own buffer, so there the default is off.
+ * The A53's L1 data cache is 4-way with 8 KB per way, so the lowest bit of the PHYSICAL page number decides
  * which half of the sets a 4 KB page uses, and with it how often the working key, its pristine copy, the stack and the
  * tables push each other out: 0.2 to 13 L1 misses per hash, about 10 cycles each, for the same binary (S8 A53, jobs
  * 0153 / 0154, 2026-12-22). A program cannot see or choose physical pages without root, so at the start each worker
@@ -679,7 +709,9 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
  * frees the rest (about 3 s per worker, once; those hashes are not counted). The hash loops only get other pointers.
  * The probe never touches the live work: it runs on a scratch struct work, so nothing it finds can be submitted. Its
  * Htarg of 0 still lets a hash with a zero top word through (the loop compares with <=, one nonce in 2^32); such a hit
- * is dropped and the step goes on after it. The real scan starts again at the first nonce and reports it once. */
+ * is dropped and the step goes on after it. The real scan starts again at the first nonce and reports it once.
+ * VERUS_KEYPICK=pack (testing aid): the same five-page layout in ONE block, taken as the system hands it out, without
+ * a probe. Tells the gain of packing apart from the gain of picking. */
 #ifndef VERUS_KEYPICK_HTARG
 #define VERUS_KEYPICK_HTARG 0            /* tests/verus_keypicktest.cpp raises it to make hits in the probe common */
 #endif
@@ -705,13 +737,15 @@ static void verus_keypick_free(struct verus_keypick *k, int keep)
 }
 static struct verus_keypick *verus_keypick_get(int thr_id)
 {
-	static int env = -2;                 /* -1 = not set: the default of the core */
+	enum { PACK = -3 };
+	static int env = -2;                 /* -1 = not set: the default of the core; PACK = one block, no probe */
 	if (env == -2) { const char *e = getenv("VERUS_KEYPICK"); int x = e ? atoi(e) : 0;
-		env = (!e || !e[0]) ? (getenv("VERUS_BUFOFF") ? 0 : -1) : (x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x))); }
+		env = (!e || !e[0]) ? (getenv("VERUS_BUFOFF") ? 0 : -1) : !strcmp(e, "pack") ? (int)PACK : (x == 1 ? 12 : (x < 2 ? 0 : (x > verus_keypick::MAXN ? (int)verus_keypick::MAXN : x))); }
 	if (!env) return NULL;
 	static __thread struct verus_keypick *k = NULL;
 	if (k) return k;
 	int n = env;
+	if (n == PACK) n = 1;
 	if (n < 0) {
 		n = 0;
 #ifdef VERUS_PERCORE
@@ -723,6 +757,13 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 	}
 	k = (struct verus_keypick *)calloc(1, sizeof(*k));
 	if (!k) return NULL;
+	if (env == PACK) {
+		void *b = mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		k->n = 1; k->state = 1;
+		if (b != MAP_FAILED) { k->block[1] = (unsigned char *)b; k->at = 1; }
+		applog(k->at ? LOG_INFO : LOG_WARNING, "VERUS_KEYPICK: thread %d: %s", thr_id, k->at ? "one packed block, no picking" : "no memory, keys stay on the stack");
+		return k;
+	}
 	k->n = n; k->padlen = (size_t)n * verus_keypick::PAGES * 3 * 4096;
 	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
 	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;
@@ -1008,7 +1049,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 7552: case 2467:   /* 7552's threaded form is two-lane only: 3 to 5 lanes use the 2467 form */
 				if (verus_x5()) { verus_v23_log(thr_id, 5, 2467); verus_scan_lanes<2467 | VERUS_V23, 5>(&c); }
 				else if (verus_x4()) { verus_v23_log(thr_id, 4, 2467); verus_scan_lanes<2467 | VERUS_V23, 4>(&c); }
-				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 1644174720); verus_scan_lanes<1644174720 | VERUS_V23>(&c); }
+				else if (sel == 7552 && verus_m2_rcp18()) { verus_v23_log(thr_id, 2, 1778392455); verus_scan_lanes<1778392455 | VERUS_V23>(&c); }
 				else if (sel == 7552) { verus_v23_log(thr_id, 2, 7552); verus_scan_lanes<7552 | VERUS_V23>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 2467); verus_scan_lanes<2467 | VERUS_V23, 3>(&c); }
 				else { verus_v23_log(thr_id, 2, 2467); verus_scan_lanes<2467 | VERUS_V23>(&c); }
@@ -1038,6 +1079,32 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			case 570432896: verus_v23_log(thr_id, 2, 570432896); verus_scan_lanes<570432896 | VERUS_V23>(&c); break;
 			/* testing aid: 570432896 with the Haraka input tail written by two vector stores (SEL bit 30, PACKBUF) */
 			case 1644174720: verus_v23_log(thr_id, 2, 1644174720); verus_scan_lanes<1644174720 | VERUS_V23>(&c); break;
+			/* testing aids (reviewer, 2026-12-24): 1644174720 with the branch-free case 0x18 arms, remainder from the visit's
+			 * reciprocal (SEL bit 1), and the same with SMULH (bit 27); 1644174720 with the case 0x0c divide started in
+			 * front of the case jump, lane 0 only (bit 14) or both lanes (bits 14 + 15) */
+#ifdef VERUS_ALL_VARIANTS
+			case 1644174722: verus_v23_log(thr_id, 2, 1644174722); verus_scan_lanes<1644174722 | VERUS_V23>(&c); break;
+#endif
+			case 1778392450: verus_v23_log(thr_id, 2, 1778392450); verus_scan_lanes<1778392450 | VERUS_V23>(&c); break;
+#ifdef VERUS_ALL_VARIANTS
+			case 1644191104: verus_v23_log(thr_id, 2, 1644191104); verus_scan_lanes<1644191104 | VERUS_V23>(&c); break;
+#endif
+#ifdef VERUS_ALL_VARIANTS
+			case 1644223872: verus_v23_log(thr_id, 2, 1644223872); verus_scan_lanes<1644223872 | VERUS_V23>(&c); break;
+#endif
+			/* testing aids (reviewer, 2026-12-24): the M2 default 1778392450 with the branch-free case 0x14 arms (SEL bit 0) and
+			 * with the fused pair jump (bit 3: one 64-way jump on both lanes' cases, straight-line pairs only); 167779712 (the
+			 * A75's 7552 with the SMULH reciprocal) with the branch-free case 0x18 arms (bit 1) */
+			case 1778392451: verus_v23_log(thr_id, 2, 1778392451); verus_scan_lanes<1778392451 | VERUS_V23>(&c); break;
+#ifdef VERUS_ALL_VARIANTS
+			case 1778392458: verus_v23_log(thr_id, 2, 1778392458); verus_scan_lanes<1778392458 | VERUS_V23>(&c); break;
+#endif
+			case 167779714: verus_v23_log(thr_id, 2, 167779714); verus_scan_lanes<167779714 | VERUS_V23>(&c); break;
+			/* testing aids (reviewer, 2026-12-24): the M2 default 1778392451 with case 0x14's first AES round of pbuf / pbsf
+			 * once per visit (SEL bit 2); the A75's 7552 with the branch-free case 0x14 arms (bit 0), and with both */
+			case 1778392455: verus_v23_log(thr_id, 2, 1778392455); verus_scan_lanes<1778392455 | VERUS_V23>(&c); break;
+			case 7553: verus_v23_log(thr_id, 2, 7553); verus_scan_lanes<7553 | VERUS_V23>(&c); break;
+			case 7557: verus_v23_log(thr_id, 2, 7557); verus_scan_lanes<7557 | VERUS_V23>(&c); break;
 			case 483: verus_v23_log(thr_id, 2, 483); verus_scan_lanes<483 | VERUS_V23>(&c); break;
 			case 419: if (verus_x4()) { verus_v23_log(thr_id, 4, 419); verus_scan_lanes<419 | VERUS_V23, 4>(&c); }
 				else if (verus_x3()) { verus_v23_log(thr_id, 3, 419); verus_scan_lanes<419 | VERUS_V23, 3>(&c); }

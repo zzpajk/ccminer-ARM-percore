@@ -69,6 +69,14 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 				fr[0], fre[0], gp[0], gpx[0], fr[N - 1], fre[N - 1], gp[N - 1], gpx[N - 1], im);
 	else
 #endif
+#if defined(__clang__) && __clang_major__ >= 15
+	/* S8 A53 default (one lane, CS 1152 | V23): keep the inner clhash out of line. Builds where LTO inlined it into
+	 * verus_scan_lanes ran ~2.6% more cycles per hash on the A53 at the same instruction count (job 0136,
+	 * deaa572 vs deaa572 + this); in today's builds LTO already keeps it separate, so this only pins that. */
+	if constexpr (N == 1 && CS == (1152 | VERUS_V23)) {
+		[[clang::noinline]] verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
+	} else
+#endif
 	verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
 	for (int l = 0; l < N; l++) {
 		unsigned char *b = L[l].buf;

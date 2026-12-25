@@ -139,14 +139,22 @@ jobs:
           clang++ -O2 -std=gnu++11 -I. -DHAVE_CONFIG_H tests/verus_targettest.cpp equi/equi-stratum.cpp -ljansson -lpthread -o targettest
           ./targettest 4096 | tee -a difftest.txt
           grep -q 'targettest exact: PASS' difftest.txt
-          # VERUS_KEYPICK (startup block picking for the one-lane keys): the miner's own scan finds the same first nonces
-          # and hashes as the portable reference, off and with 4 / 12 blocks, also when a new job interrupts the probe
+          # the miner's own verus_full_check (verusscan.cpp included, production defines) at the target boundary
           PD="-DVERUS_X2 -DVERUS_AUTO -DVERUS_PERCORE -DVERUS_PRISTINE"
           clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 $PD -I. -Iverus -c verus/verus_clhash_portable.cpp -o clprod.o
           for t in 22:"" 23:-DVERUS_TEST_V23; do
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 $PD ${t#*:} -I. -Iverus \
+              tests/verus_fullcheckboundary.cpp clprod.o hk.o hkp.o -o fcb_${t%%:*}
+            ./fcb_${t%%:*} 20000 | tee -a difftest.txt
+          done
+          [ "$(grep -c 'fullcheckboundary.*PASS' difftest.txt)" = 2 ]
+          # VERUS_KEYPICK (startup block picking for the one-lane keys): the miner's own scan finds the same first nonces
+          # and hashes as the portable reference, off, with 4 / 12 blocks (also when a new job interrupts the probe) and with
+          # one block taken as it comes (pack)
+          for t in 22:"" 23:-DVERUS_TEST_V23; do
+            clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 $PD ${t#*:} -I. -Iverus \
               tests/verus_keypicktest.cpp clprod.o hk.o hkp.o -o keypick_${t%%:*}
-            for k in 0 1 4; do VERUS_KEYPICK=$k ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
+            for k in 0 1 4 pack; do VERUS_KEYPICK=$k ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
             # unset: on for the S8's Cortex-A53, off for the A55 and for an A53 in any other phone
             for c in d03 d05; do KT_PART=$c ./keypick_${t%%:*} 300 | tee -a difftest.txt; done
             KT_PART=d03 KT_BIG=0 ./keypick_${t%%:*} 300 | tee -a difftest.txt
@@ -155,9 +163,9 @@ jobs:
               tests/verus_keypicktest.cpp clprod.o hk.o hkp.o -o keypickhit_${t%%:*}
             VERUS_KEYPICK=4 ./keypickhit_${t%%:*} 50 | sed 's/keypicktest/keypicktest (all hits)/' | tee -a difftest.txt
           done
-          [ "$(grep -c 'keypicktest.*PASS' difftest.txt)" = 14 ]
+          [ "$(grep -c 'keypicktest.*PASS' difftest.txt)" = 16 ]
           # the lane code in 2.3 (SEL bit 20) against the single-nonce 2.3 loop: every value with a 2.3 form
-          for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:570432896 2:1644174720 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:537134208 1:1074005120 1:396416 1:128; do
+          for v in 2:7552 2:7584 2:3456 2:2104704 2:4201856 2:12590464 2:14687616 2:16784768 2:33561984 2:67116416 2:167779712 2:301997440 2:570432896 2:1644174720 2:1644174722 2:1778392450 2:1644191104 2:1644223872 2:1778392451 2:1778392458 2:167779714 2:1778392455 2:7553 2:7557 2:2467 2:419 2:483 2:384 2:0 3:2467 3:419 3:2465 3:417 4:2467 4:419 5:2467 1:263296 1:787584 1:17040512 1:33817728 1:537134208 1:1074005120 1:396416 1:128; do
             n=${v%%:*}; f=${v#*:}
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 -DVERUS_ALL_VARIANTS -DVERUS_TEST_V23 -DVERUS_LANES=$n -DVERUS_SEL_FORCE=$f -I. -Iverus \
               tests/verus_x2test.cpp clx2.o hk.o hkp.o -o x2test23_${n}_${f}
@@ -165,7 +173,7 @@ jobs:
           done
           for v in baseline pristine x2percore x2percorep; do echo "banner $v: $(./out/ccminer-$v --version 2>&1 | grep -o 'Verus variant: .*' | head -1)" | tee -a difftest.txt; done
           ! grep -q FAIL difftest.txt
-          [ "$(grep -c 'x2test.*PASS' difftest.txt)" = 138 ]
+          [ "$(grep -c 'x2test.*PASS' difftest.txt)" = 148 ]
           # 2.3 step forms against the reference step, both key stores forced onto one slot in half the steps
           for b in "" "-DVERUS_V23MASK"; do
             clang++ -O2 -march=armv8-a+crypto -fno-strict-aliasing -std=gnu++11 -DVERUS_X2 $b -I. -Iverus tests/verus_v23steptest.cpp hk.o hkp.o -o v23steptest
@@ -185,7 +193,10 @@ jobs:
           grep -q 'pristinetest.*PASS' difftest.txt
       - name: One-step build script (build-verus.sh, system clang)
         run: |
+          # (CI on variants also measures the memory of every compiler run of this build)
+          set -o pipefail
           bash build-verus.sh --system-clang | tee bv.log | tail -5
+          grep -q 'at a time' bv.log
           grep -q "restoring jump tables" bv.log
           ./ccminer-verus --version 2>&1 | grep -q 'Verus variant: x2percore+pristine'
           hs=$(./ccminer-verus -a verus --benchmark -t 1 --time-limit 10 --no-color 2>&1 | grep -E '^[0-9]+$' | tail -1)

@@ -18,7 +18,9 @@
 #          --pgo-gen: LLVM IR-instrumented build (-fprofile-generate) -> ./ccminer-verus-train23
 #          --pgo-use=FILE: profile-optimised build from an llvm-profdata file -> ./ccminer-verus-pgo23
 #          (tools/verus-pgo23.sh runs the whole build / train / rebuild sequence)
-#          --all-variants also builds every measured test variant (VERUS_SEL etc.); needs ~2.5 GB of free RAM
+#          --all-variants also builds every measured test variant (VERUS_SEL etc.); needs ~2.5 GB of free RAM or more
+# Memory:  the hash code is compiled in pieces of at most PIECE_MB each (VERUS_SPLIT); how many run at once depends on the
+#          free memory. A compiler killed for lack of memory is retried alone. Exit code 3 = the build ran out of memory.
 # Output:  ./ccminer-verus   (the source tree itself is left untouched; the build happens in a copy)
 # Run:     ./ccminer-verus -a verus -o stratum+tcp://YOUR_POOL:PORT -u YOUR_WALLET.WORKER -p x -t 8
 # Check:   ./ccminer-verus -a verus --benchmark -t 8 --time-limit 20
@@ -30,12 +32,17 @@
 
 set -u
 cd "$(dirname "$0")" || exit 1
+PIECE_MB=700     # most memory one compiler run may need; CI on the variants branch enforces it
+WHOLE_MB=2200    # the same for sources from before 2026-12-24, with the hash code in one piece (side builds of old commits)
 SRC=$(pwd); WORK="${VERUS_WORK:-$HOME/ccminer-verus-build}"; JOBS=""; WANT=17; SYSCLANG=0; ALLV=""; ZIP=""; OUT=ccminer-verus; TUNE=""; PGO=""
 while [ $# -gt 0 ]; do case "$1" in -j) JOBS="$2"; shift 2;; --system-clang) SYSCLANG=1; shift;; --all-variants) ALLV=" -DVERUS_ALL_VARIANTS"; shift;; --zipmix) ZIP=" -DVERUS_ZIPMIX"; OUT=ccminer-verus-zipmix; shift;; --v23br) OUT=ccminer-verus-v23br; shift;; --v23mask) ZIP=" -DVERUS_V23MASK"; OUT=ccminer-verus-v23mask; shift;; --tune=*) TUNE="${1#--tune=}"; case "$TUNE" in ""|*[!a-z0-9-]*) echo "bad --tune value"; exit 2;; esac; OUT=ccminer-verus-tune-$TUNE; shift;; --pgo-gen) PGO="-fprofile-generate"; OUT=ccminer-verus-train23; shift;; --pgo-use=*) f="${1#--pgo-use=}"; [ -s "$f" ] || { echo "no profile file: $f"; exit 2; }; case "$f" in /*) ;; *) f="$(pwd)/$f";; esac; case "$f" in *[\ \'\"]*) echo "profile path must not contain spaces or quotes"; exit 2;; esac; PGO="-fprofile-use=$f"; OUT=ccminer-verus-pgo23; shift;; *) echo "unknown option: $1"; exit 2;; esac; done
 have() { command -v "$1" >/dev/null 2>&1; }
 SUDO=""; [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
 
-if have pkg && [ -d /data/data/com.termux ]; then
+if [ -n "${VERUS_CROSS:-}" ]; then   # set by tools/verus-xbuild.sh: clang on PATH already targets that host
+  echo "[1/5] Cross build for $VERUS_CROSS: no packages installed"
+  SYSCLANG=1
+elif have pkg && [ -d /data/data/com.termux ]; then
   echo "[1/5] Installing build dependencies (Termux)..."
   # upgrade everything first: installing one package on an outdated Termux can pull in a git or curl
   # newer than the phone's openssl ("CANNOT LINK EXECUTABLE git: library libcrypto.so.4 not found")
@@ -120,9 +127,41 @@ B="$WORK/build"; rm -rf "$B"; mkdir -p "$B"
   { if [ -n "$RMF" ]; then echo "$RMF" | tr '|' '\n' | while IFS= read -r f; do sed -i "s# $f##g" configure.sh; done; fi; true; } && \
   { if [ -n "$JT" ]; then sed -i "s#^extracflags=\"#extracflags=\"-mllvm $JT #" configure.sh; sed -i "s#LDFLAGS=\"-v -flto#LDFLAGS=\"-v -flto -Wl,-mllvm,$JT#" configure.sh; fi; true; } && \
   { if [ -n "$TUNE" ]; then sed -i "s#-mtune=cortex-a53#-mtune=$TUNE#g" configure.sh; fi; true; } && \
-  sh ./configure.sh && make -j"$JOBS" CPPFLAGS="-DVERUS_X2 -DVERUS_AUTO -DVERUS_PERCORE -DVERUS_PRISTINE$ALLV$ZIP" ) >"$WORK/build.log" 2>&1
-if [ ! -x "$B/ccminer" ] || ! grep -qE '(baseline|zipmix|v23mask)\+x2percore\+pristine' "$B/ccminer"; then
-  echo "BUILD FAILED. Last lines of $WORK/build.log:"; tail -25 "$WORK/build.log"; exit 1
+  { if [ -n "${VERUS_CROSS:-}" ]; then sed -i "s#^./configure #./configure --host=$VERUS_CROSS #" configure.sh; fi; true; } && \
+  sh ./configure.sh ) >"$WORK/build.log" 2>&1; CONF=$?
+
+mem_mb() { awk -v k="$1:" '$1 == k {print int($2 / 1024)}' /proc/meminfo 2>/dev/null; }
+mem_state() { echo "$(mem_mb MemAvailable) MB of $(mem_mb MemTotal) MB available, swap $(mem_mb SwapFree) of $(mem_mb SwapTotal) MB free"; }
+mk() { # make arguments; 0 = ok, 3 = a compiler was killed or ran out of memory, 1 = any other error
+  local from; from=$(wc -l < "$WORK/build.log")
+  ( cd "$B" && make "$@" CPPFLAGS="-DVERUS_X2 -DVERUS_AUTO -DVERUS_PERCORE -DVERUS_PRISTINE -DVERUS_SPLIT$ALLV$ZIP" ) >>"$WORK/build.log" 2>&1 && return 0
+  tail -n +"$((from + 1))" "$WORK/build.log" | grep -qE '(^|[ :])Killed|Error 137|signal 9|SIGKILL|bad_alloc|[Oo]ut of memory|Cannot allocate memory' && return 3
+  return 1
+}
+# The hash code first, on its own: its pieces need by far the most memory. Then everything else, and the link (~0.3 GB).
+HEAVY=""; for f in "$B"/verus/verus_clhash_part[0-9]*.cpp "$B"/verus/verus_clhash_portable.cpp; do
+  [ -f "$f" ] && { f=${f##*/}; HEAVY="$HEAVY verus/ccminer-${f%.cpp}.o"; }; done
+NEED=$PIECE_MB; [ -f "$B/verus/verus_clhash_part1.cpp" ] || NEED=$WHOLE_MB; [ -n "$ALLV" ] && NEED=$WHOLE_MB
+AVAIL=$(mem_mb MemAvailable); HJ=$JOBS
+[ -n "$AVAIL" ] && { HJ=$(( (AVAIL - 200) / NEED )); [ "$HJ" -lt 1 ] && HJ=1; [ "$HJ" -gt "$JOBS" ] && HJ=$JOBS; }
+echo "  memory: $(mem_state); the hash code needs up to $NEED MB per compiler, $HJ at a time"
+[ "${AVAIL:-$NEED}" -lt "$NEED" ] && echo "  WARNING: less memory available than one compiler may need; close other apps if the build fails"
+RC=$CONF
+[ $RC = 0 ] && for step in "$HJ$HEAVY" "$JOBS"; do   # jobs, then the make targets (none = the whole miner)
+  j=${step%% *}; t=""; [ "$step" != "$j" ] && t=${step#* }
+  mk -j"$j" $t; RC=$?
+  for try in 1 2; do
+    [ $RC = 3 ] || break
+    echo "  a compiler was killed for lack of memory ($(mem_state)); retry $try of 2, one compiler at a time"
+    sleep 20; mk -j1 $t; RC=$?
+  done
+  [ $RC = 0 ] || break
+done
+if [ $RC != 0 ] || [ ! -x "$B/ccminer" ] || ! grep -qE '(baseline|zipmix|v23mask)\+x2percore\+pristine' "$B/ccminer"; then
+  if [ $RC = 3 ]; then echo "BUILD RAN OUT OF MEMORY: $(mem_state). Close other apps (or reboot) and run it again."
+  else echo "BUILD FAILED."; RC=1; fi
+  echo "Errors in $WORK/build.log:"; grep -nE 'error|Error [0-9]|Killed|undefined|No such file' "$WORK/build.log" | tail -12 | cut -c1-300
+  echo "Last lines:"; tail -8 "$WORK/build.log" | cut -c1-300; exit $RC
 fi
 cp "$B/ccminer" "$SRC/$OUT"   # --zipmix: a side binary, ccminer-verus is left as it was
 echo "[5/5] Done: $SRC/$OUT"

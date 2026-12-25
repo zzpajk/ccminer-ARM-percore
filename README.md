@@ -357,8 +357,7 @@ On the small cores, choosing the place in memory gave 0.5 to 0.65%. Keeping thei
   phone that cost 2.6 to 4.3%, about as much as all the code changes together gained. The two S8s that stay at
   2314 MHz all the time are the two that reach 5.60 MH/s.
 - **Power:** one S8 fell to 68% of its speed while it still reported full clock speed and was not hot. Its power chip was
-  warning of low voltage thousands of times per second. That phone runs on USB power alone. After a new USB
-  cable and a restart it was back to normal.
+  warning of low voltage thousands of times per second. After a new USB cable and a restart it was back to normal.
 
 ### Where it stands
 

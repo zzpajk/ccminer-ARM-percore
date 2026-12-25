@@ -160,7 +160,10 @@ static inline void verus_fixkey_pristine_sel(const uint16_t * __restrict sj16, _
  * bit 16 (65536) without goto / lean: j32, the journal holds each round's two key positions as two 32-bit words side by
  * side (fixrand must hold 256 bytes), restored by verus_fixkey_pristine_j32 (needs 128); with it, bit 17 restores with
  * the index shifted first (_j32sh, a test of the scaled address) and is not a clhash bit. VERUS_SEL1=328832 / 459904
- * (the A53's 263296 + j32 / + j32sh), 2.3 only (Astra round 4, 2026-12-25).
+ * (the A53's 263296 + j32 / + j32sh), 2.3 only (Astra round 4, 2026-12-25). Dropped the same day, VERUS_ALL_VARIANTS
+ * only: S8 A53 CPU3, 8 runs each on two phones, 263296 3671.8 / 3674.7 cycles per hash, 328832 +0.05 / +0.04% with 91
+ * fewer instructions, 459904 +0.12 / +0.15%. perf record: _b4 and _j32 both take 7.9% of the cycles (~290 per hash),
+ * so the restore waits on its 128 key loads and stores, not on the index arithmetic.
  * bit 18 (262144): batch, key restore four rounds per step (verus_fixkey_pristine_b4 / _sel_b4); not a clhash bit.
  * Three lanes (VERUS_X3=1 at run time, Mongoose M1/M2 with 3456 or 265600): verusclhash_port2_2_xN<3, 3200>.
  * bit 12 (4096): threaded dispatch, every case body ends with its own jump to the next case (computed goto,

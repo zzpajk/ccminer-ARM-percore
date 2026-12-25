@@ -2300,8 +2300,11 @@ template void verusclhash_port2_2_xN<2, (7296 | 4194304 | 8388608) | VERUS_V23>(
 template void verusclhash_port2_2_xN<2, (7296 | 2097152 | 4194304 | 8388608) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<1, 1152 | 524288 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* 2.3 testing aid (Astra round 4, 2026-12-25): VERUS_SEL1=328832 / 459904, the A53's 263296 with the 32-bit journal
- * (SEL bit 16, j32); bit 17 picks the restore code only (verus_x2.h), so both run this one clhash */
+ * (SEL bit 16, j32); bit 17 picks the restore code only (verus_x2.h), so both run this one clhash. Dropped the same day
+ * (flat on the S8 A53, verus_clhash.h), so only with VERUS_ALL_VARIANTS */
+#ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<1, 1152 | 65536 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 /* 2.3 testing aid (2026-12-01): VERUS_SEL=16784768 / VERUS_SEL1=17040512, the M2 7552 and the A53 263296 with the
  * first AES round of the buffer words taken from the row table (SEL bit 24, VERUS_V23AT) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_V23AT) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

@@ -2000,7 +2000,13 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #define VERUS_TH_EDIV(l) ((SEL & VERUS_V23) && ((l) == 0 ? (SEL & VERUS_EDIV0) : (SEL & VERUS_EDIV1)) != 0)
 #define VERUS_TH_NEXT(tab, l) { selv = (uint64_t)_mm_cvtsi128_si64_emu(acc[l]); \
 		if (VERUS_TH_EDIV(l)) edv[l] = verus_ediv0c(selv, rs[l], pcb[l], keyMask, (SEL & VERUS_V23AT) ? 8 : 4); \
-		goto *tab[verus_fold_index(selv)]; }
+		VERUS_TH_JUMP(tab) }
+		/* SEL bit 64 with the threaded dispatch (testing aid, 2026-12-25): every case jump keeps its own indirect
+		 * branch, but to a slot of a shared branch table (64 direct branches, one per fold index) instead of
+		 * through a table load: add + br, no ldr in front of the indirect jump (shorter until a mispredicted
+		 * jump resolves; one extra direct branch on every jump). */
+#define VERUS_TH_JUMP(tab) if (SEL & 64) { asm goto("add x16, %0, %1, lsl #2\n\tbr x16" : : "r"(tab##_bt), "r"(verus_fold_index(selv)) : "x16" : tab##_tramp); } \
+		else goto *tab[verus_fold_index(selv)];
 #define VERUS_TH_BODY(P, l, t, AFTER) P##t: verus_round_port2_2<SEL, t>(acc[l], i, rs[l], pcb[l], keyMask, fr[l], fre[l], gp[l], gpx[l], selv, nullptr, nullptr, nullptr, nullptr, rcv, VERUS_TH_EDIV(l), edv[l]); AFTER
 #define VERUS_TH_LANE(P, l, AFTER) \
 		VERUS_TH_BODY(P, l, 0, AFTER) VERUS_TH_BODY(P, l, 1, AFTER) VERUS_TH_BODY(P, l, 2, AFTER) VERUS_TH_BODY(P, l, 3, AFTER) \
@@ -2028,6 +2034,9 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_53, &&verus_tb_54, &&verus_tb_7,
 			&&verus_tb_0, &&verus_tb_1, &&verus_tb_2, &&verus_tb_3, &&verus_tb_4, &&verus_tb_61, &&verus_tb_62, &&verus_tb_7 };
 		uint64_t i = 0, selv;
+		/* branch-table addresses (SEL bit 64) in registers; opaque so they are formed once */
+		const void *tab_a_bt = (SEL & 64) ? &&tab_a_tramp : nullptr, *tab_b_bt = (SEL & 64) ? &&tab_b_tramp : nullptr;
+		if (SEL & 64) __asm__("" : "+r"(tab_a_bt), "+r"(tab_b_bt));
 		/* SEL bit 29: the 2.3 round constant (hi -1, lo i + 1), one vector ADD per round for both lanes */
 		__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });
 		/* rc - {-1, 0}: {-1, 0} is one MOVI d (no literal load), opaque so the compiler keeps the SUB */
@@ -2045,8 +2054,20 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #define VERUS_TH_AFTER_B { if (++i == 32) goto verus_th_done; VERUS_TH_RCINC VERUS_TH_NEXT(tab_a, 0) }
 		VERUS_TH_LANE(verus_ta_, 0, VERUS_TH_AFTER_A)
 		VERUS_TH_LANE(verus_tb_, N - 1, VERUS_TH_AFTER_B)
+		/* the two branch tables (SEL bit 64), reached only through the jumps above: slot = fold index
+		 * (case | rounds << 3), same targets as tab_a / tab_b */
+#define VERUS_TT_ROW(a, b) "\tb %l0\n\tb %l1\n\tb %l2\n\tb %l3\n\tb %l4\n\tb %l" #a "\n\tb %l" #b "\n\tb %l5\n"
+#define VERUS_TT(P) asm goto(VERUS_TT_ROW(6, 14) VERUS_TT_ROW(7, 15) VERUS_TT_ROW(8, 16) VERUS_TT_ROW(9, 17) VERUS_TT_ROW(10, 18) VERUS_TT_ROW(11, 19) VERUS_TT_ROW(12, 20) VERUS_TT_ROW(13, 21) \
+			: : : : P##0, P##1, P##2, P##3, P##4, P##7, P##5, P##13, P##21, P##29, P##37, P##45, P##53, P##61, P##6, P##14, P##22, P##30, P##38, P##46, P##54, P##62);
+		if (SEL & 64) {
+	tab_a_tramp: VERUS_TT(verus_ta_)
+	tab_b_tramp: VERUS_TT(verus_tb_)
+		}
+#undef VERUS_TT_ROW
+#undef VERUS_TT
 	verus_th_done: ;
 #undef VERUS_TH_NEXT
+#undef VERUS_TH_JUMP
 #undef VERUS_TH_EDIV
 #undef VERUS_TH_BODY
 #undef VERUS_TH_LANE
@@ -2324,6 +2345,8 @@ template void verusclhash_port2_2_xN<2, (7306 | VERUS_R18 | VERUS_R18S | VERUS_V
  * case 0x14's first AES round of pbuf / pbsf once per visit (VERUS_H14, SEL bit 2); VERUS_SEL=7553 / 7557, the A75's 7552
  * with the branch-free case 0x14 arms (bit 0) / and the hoisted first round (bits 0 + 2) */
 template void verusclhash_port2_2_xN<2, (7303 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* testing aid (2026-12-25): VERUS_SEL=1778392519, the S8 M2 default 1778392455 with the threaded branch-table jump (SEL bit 64) */
+template void verusclhash_port2_2_xN<2, (7367 | VERUS_R18 | VERUS_R18S | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 7297 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(5)

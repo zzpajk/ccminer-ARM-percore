@@ -5,7 +5,7 @@ A Verus (VerusHash 2.3) CPU miner for ARM64 phones and boards, tuned per CPU cor
 Based on [Oink70/CCminer-ARM-optimized](https://github.com/Oink70/CCminer-ARM-optimized), which is based on
 [monkins1010/ccminer (ARM)](https://github.com/monkins1010/ccminer/tree/ARM). No dev fee, no donation code.
 
-**Newest build: 25 December 2026.** The Galaxy S8 is about 4% faster on VerusHash 2.3, and the miner no longer
+**Newest version: 3.8.3-4-percore3 (25 December 2026).** The Galaxy S8 is about 4% faster on VerusHash 2.3, and the miner no longer
 pauses while it waits for the next pool job. See [what is new](#what-is-new-december-2026) and
 [what we learned tuning the S8](#what-we-learned-tuning-the-galaxy-s8).
 
@@ -16,7 +16,7 @@ pauses while it waits for the next pool job. See [what is new](#what-is-new-dece
 - Shares are fully checked on the phone before they are sent, so the pool does not get "low difficulty" shares.
 - One-step install scripts for Termux and UserLAnd.
 
-Current version: **3.8.3-4-percore2** (shown when the miner starts).
+Current version: **3.8.3-4-percore3** (shown when the miner starts).
 
 ## Speed
 
@@ -54,6 +54,8 @@ Exynos phones above were measured.
 
 ## What is new: December 2026
 
+Changes in 3.8.3-4-percore3 since 3.8.3-4-percore2, the release of 3 December:
+
 | Change | Phones | Effect |
 |---|---|---|
 | New VerusHash 2.3 code for the big cores | S8 | big cores 4% faster |
@@ -71,9 +73,9 @@ to 0.6 seconds before they went on, and again every 10 seconds until the next jo
 the benchmark showed it, so the tables here do not include this gain. The 5% is calculated from the code. It fits what
 another developer measured on an S9: a real hashrate 3 to 5% below the displayed one.
 
-**Do you have the new build?** The version number is the same as on 3 December. On an S8, look at the start log: the big
-cores (threads 4 to 7) must show `SEL 1778392455`; the release of 3 December shows `SEL 33561984`. On any phone,
-`git -C ~/ccminer log -1` shows the date of the source you have: it must be 25 December 2026 or later.
+**Do you have the new version?** The miner prints its version when it starts. On an S8 you can also look at the start log:
+the big cores (threads 4 to 7) must show `SEL 1778392455`; percore2 of 3 December shows `SEL 33561984`. If yours says
+percore2 but shows `SEL 1778392455`, it already has the same miner code.
 
 ## What you need
 

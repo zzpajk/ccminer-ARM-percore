@@ -25,6 +25,9 @@
 #            | jump: tests/m2jump.c as root on each listed cpu: cycles and branch misses per case jump with 8, 14, 16,
 #            17, 18, 22 and 32 targets per jump (Astra round 4). "sels" is the fork commit to build it from, "seconds"
 #            the number of passes. No miner may run (refused like the other modes).
+#            sels COMMIT:NAME runs tests/NAME.c of that commit the same way (Astra round 5): m2jump4 (index from the
+#            current or the other lane, target from a table or computed), a53restore (key restore bandwidth),
+#            a53branch (A53 mispredict penalty of the 0x14 / 0x18 inner arms, branch-free forms)
 #            | picks: KEYPICK's own startup probe, many times (needs bin=NAME built with tools/patches/keypick-log.patch):
 #            starts=N (default 20) miner starts with a thread on every listed cpu, each start only until all its A53
 #            workers have picked, "seconds" pause in between; sels = kN, taken in turn. The patched miner lists every
@@ -149,11 +152,14 @@ fi
 if [ "$MODE" = jump ]; then
 	# no miner here (unlike geom): it shares the cluster's clock and caches
 	G="$HOME/verus-runs/jump"; rm -rf "$G"; mkdir -p "$G"
-	git -C "$HOME/verus-runs/fork.git" show "$SELS:tests/m2jump.c" > "$G/m2jump.c" || { echo "cannot read tests/m2jump.c of $SELS"; exit 1; }
-	clang -O2 "$G/m2jump.c" -o "$G/m2jump" || { echo "m2jump build failed"; exit 1; }
+	JC=${SELS%%:*}; JP=m2jump; case "$SELS" in *:*) JP=${SELS#*:};; esac
+	case "$JP" in ''|*[!a-z0-9]*) echo "program name must be lower-case letters and digits"; exit 2;; esac
+	git -C "$HOME/verus-runs/fork.git" show "$JC:tests/$JP.c" > "$G/$JP.c" || { echo "cannot read tests/$JP.c of $JC"; exit 1; }
+	clang -O2 "$G/$JP.c" -o "$G/$JP" || { echo "$JP build failed"; exit 1; }
+	echo "$(ts) built tests/$JP.c of $JC"
 	for i in $(seq "$SEC"); do
 		echo "$(ts) pass $i of $SEC, clocks: $(for c in $(echo "$CPUS" | tr ',' ' '); do printf 'cpu%s %s MHz ' $c $(( $(cat $C/cpu$c/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )); done)"
-		asroot 600 "$G/m2jump $(echo "$CPUS" | tr ',' ' ')" || { rc=$?; rm -rf "$G"; exit $rc; }
+		asroot 600 "$G/$JP $(echo "$CPUS" | tr ',' ' ')" || { rc=$?; rm -rf "$G"; exit $rc; }
 	done
 	rm -rf "$G"; echo "$(ts) done"; exit 0
 fi

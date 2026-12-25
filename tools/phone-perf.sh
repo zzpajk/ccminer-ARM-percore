@@ -22,6 +22,9 @@
 #            | geom: L1 data cache of each listed cpu (ways, KB per way, physical or virtual page bits), measured by
 #            tests/l1geom.c as root. "sels" is the fork commit to build it from. It takes seconds and counts only its
 #            own thread's refills, so it is the one mode that also runs next to a working miner.
+#            | jump: tests/m2jump.c as root on each listed cpu: cycles and branch misses per case jump with 8, 14, 16,
+#            17, 18, 22 and 32 targets per jump (Astra round 4). "sels" is the fork commit to build it from, "seconds"
+#            the number of passes. No miner may run (refused like the other modes).
 #            | picks: KEYPICK's own startup probe, many times (needs bin=NAME built with tools/patches/keypick-log.patch):
 #            starts=N (default 20) miner starts with a thread on every listed cpu, each start only until all its A53
 #            workers have picked, "seconds" pause in between; sels = kN, taken in turn. The patched miner lists every
@@ -57,7 +60,7 @@ set -u
 SEC="${1:-30}"; CPUS="${2:-auto}"; MODE="${3:-both}"; SELS="${4:-default}"; shift $(( $# < 4 ? $# : 4 ))
 case "$SEC" in ''|*[!0-9]*|0) echo "seconds must be a number"; exit 2;; esac
 REV=cpu-cycles; case "$MODE" in fullmiss) MODE=full; REV=branch-misses;; fulll1) MODE=full; REV=L1-dcache-load-misses;; esac   # fulll1: where the L1 data-cache load misses are   # fullmiss: the full listing with branch-miss samples (where mispredicts are detected)
-case "$MODE" in stat|record|both|full|ablate|tid|place|geom|picks) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place, geom or picks"; exit 2;; esac
+case "$MODE" in stat|record|both|full|ablate|tid|place|geom|jump|picks) ;; *) echo "mode must be stat, record, both, full, fullmiss, fulll1, ablate, tid, place, geom, jump or picks"; exit 2;; esac
 case "$CPUS" in auto) ;; *[!0-9,]*|'') echo "cpus must be auto or a list like 0,4"; exit 2;; esac
 case "$SELS" in *[!a-z0-9,:-]*|'') echo "sels must be a list like default,384,l1,bin:verus-pgo23"; exit 2;; esac
 binpath() { local b; case "$1" in ''|*[!a-z0-9-]*) return 1;; esac   # NAME -> path of ccminer-NAME
@@ -141,6 +144,18 @@ if [ "$MODE" = geom ]; then
 	echo "device tree: $(asroot 10 'for d in /proc/device-tree/cpus/cpu@*; do for f in $d/d-cache-*; do [ -e $f ] && echo $f $(od -An -tx1 $f); done; done' 2>/dev/null | tr '\n' ';')"
 	asroot 300 "$G/l1geom $(echo "$CPUS" | tr ',' ' ')"; rc=$?
 	rm -rf "$G"; echo "$(ts) done"; exit $rc
+fi
+
+if [ "$MODE" = jump ]; then
+	# no miner here (unlike geom): it shares the cluster's clock and caches
+	G="$HOME/verus-runs/jump"; rm -rf "$G"; mkdir -p "$G"
+	git -C "$HOME/verus-runs/fork.git" show "$SELS:tests/m2jump.c" > "$G/m2jump.c" || { echo "cannot read tests/m2jump.c of $SELS"; exit 1; }
+	clang -O2 "$G/m2jump.c" -o "$G/m2jump" || { echo "m2jump build failed"; exit 1; }
+	for i in $(seq "$SEC"); do
+		echo "$(ts) pass $i of $SEC, clocks: $(for c in $(echo "$CPUS" | tr ',' ' '); do printf 'cpu%s %s MHz ' $c $(( $(cat $C/cpu$c/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )); done)"
+		asroot 600 "$G/m2jump $(echo "$CPUS" | tr ',' ' ')" || { rc=$?; rm -rf "$G"; exit $rc; }
+	done
+	rm -rf "$G"; echo "$(ts) done"; exit 0
 fi
 
 if [ "$MODE" = ablate ]; then

@@ -43,6 +43,9 @@ echo "[1/5] Updating Termux packages..."
 if [ "$UPGRADE" = 1 ]; then
 	pkg update "${APTOPT[@]}" 2>&1 | tail -2
 	pkg upgrade "${APTOPT[@]}" 2>&1 | tail -2
+	# the upgrade can replace OpenSSH under the running sshd, which then resets every new login
+	# ("kex_exchange_identification: Connection reset by peer") and the box loses the build: restart it
+	if pgrep -x sshd >/dev/null 2>&1; then (sleep 2; pkill -x sshd; sleep 1; sshd) </dev/null >/dev/null 2>&1 & fi
 else
 	pkg update "${APTOPT[@]}" >/dev/null 2>&1
 fi

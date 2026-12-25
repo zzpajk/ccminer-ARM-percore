@@ -86,6 +86,41 @@ static inline void verus_fixkey_pristine_sel_b4(const uint16_t * __restrict sj16
 	}
 }
 
+/* SEL bit 16 (65536) with pristine, "j32" (Astra round 4, 2026-12-25): the journal holds each round's two key
+ * positions as two 32-bit words side by side. A round's pair is one 64-bit load (LDP), and the positions go into the
+ * key addresses as they are, scaled by the load and store themselves: [base, index, lsl #4] (the 16-bit journal needs
+ * a shift and a mask for most of them). The empty asm hides that the load and the store use the same index; without it
+ * clang shifts each index once and uses unscaled addresses (+64 instructions). With bit 17 (459904) it does exactly that:
+ * the same code with the shift, to tell the cost of the scaled address on the core. Same order as _b4: four rounds per
+ * step, eight key loads, then eight stores. */
+#if defined(__aarch64__)
+#define VERUS_J32_HIDE(x) __asm__("" : "+r"(x))
+#else
+#define VERUS_J32_HIDE(x) ((void)0)
+#endif
+#define VERUS_J32_BODY(HIDE) \
+	typedef uint32_t __attribute__((may_alias)) u32a; \
+	const u32a *j = (const u32a *)j16; \
+	_Pragma("clang loop unroll(full)") \
+	for (int i = 0; i < 64; i += 8) { \
+		uint32_t a0 = j[i], b0 = j[i + 1], a1 = j[i + 2], b1 = j[i + 3], a2 = j[i + 4], b2 = j[i + 5], a3 = j[i + 6], b3 = j[i + 7]; \
+		const __m128i v0 = pristine[a0], v1 = pristine[b0], v2 = pristine[a1], v3 = pristine[b1]; \
+		const __m128i v4 = pristine[a2], v5 = pristine[b2], v6 = pristine[a3], v7 = pristine[b3]; \
+		HIDE(a0); HIDE(b0); HIDE(a1); HIDE(b1); HIDE(a2); HIDE(b2); HIDE(a3); HIDE(b3); \
+		key[a0] = v0; key[b0] = v1; key[a1] = v2; key[b1] = v3; \
+		key[a2] = v4; key[b2] = v5; key[a3] = v6; key[b3] = v7; \
+	}
+#define VERUS_J32_KEEP(x) ((void)(x))
+static inline void verus_fixkey_pristine_j32(const uint16_t * __restrict j16, __m128i * __restrict key, const __m128i * __restrict pristine)
+{
+	VERUS_J32_BODY(VERUS_J32_HIDE)
+}
+static inline void verus_fixkey_pristine_j32sh(const uint16_t * __restrict j16, __m128i * __restrict key, const __m128i * __restrict pristine)
+{
+	VERUS_J32_BODY(VERUS_J32_KEEP)
+}
+#undef VERUS_J32_BODY
+
 /* SEL bit 11 (2048): the journal is the round's 64-bit selector (32 of them at sj); the two key positions of
  * a round are its bits 5..13 and 32..40 (keyMask 511). */
 static inline void verus_fixkey_pristine_sel(const uint16_t * __restrict sj16, __m128i * __restrict key, const __m128i * __restrict pristine)
@@ -122,6 +157,10 @@ static inline void verus_fixkey_pristine_sel(const uint16_t * __restrict sj16, _
  * (instantiated: 2176 3200; scan values 2432 3456; needs bit 128).
  * lean without fold for Mongoose M3/M4: 2211 / 3235 (+fold control); scan values 2467 / 3491.
  * bit 17 (131072): j16, with lean: the old 16-bit journal (fixrand / fixrandex) instead of the selector journal.
+ * bit 16 (65536) without goto / lean: j32, the journal holds each round's two key positions as two 32-bit words side by
+ * side (fixrand must hold 256 bytes), restored by verus_fixkey_pristine_j32 (needs 128); with it, bit 17 restores with
+ * the index shifted first (_j32sh, a test of the scaled address) and is not a clhash bit. VERUS_SEL1=328832 / 459904
+ * (the A53's 263296 + j32 / + j32sh), 2.3 only (Astra round 4, 2026-12-25).
  * bit 18 (262144): batch, key restore four rounds per step (verus_fixkey_pristine_b4 / _sel_b4); not a clhash bit.
  * Three lanes (VERUS_X3=1 at run time, Mongoose M1/M2 with 3456 or 265600): verusclhash_port2_2_xN<3, 3200>.
  * bit 12 (4096): threaded dispatch, every case body ends with its own jump to the next case (computed goto,

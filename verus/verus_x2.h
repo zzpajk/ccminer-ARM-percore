@@ -47,7 +47,10 @@ static inline void verus_fixkey_lane(const struct verus_lane *l)
 template<int N, int SEL = VERUS_SEL_DEFAULT>
 static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *L, const unsigned char *const *nonce)
 {
-	constexpr int CS = SEL & ~(256 | 262144 | VERUS_PACKBUF);   /* bits that matter to the clhash rounds */
+	/* j32 (SEL bit 16 without goto / lean, 32-bit journal): bit 17 picks the restore code, it is not a clhash bit there */
+	constexpr bool J32 = (SEL & 65536) && !(SEL & (2048 | 8192));
+	static_assert(!J32 || (SEL & 128), "the 32-bit journal (SEL bit 16) needs the pristine restore (bit 128)");
+	constexpr int CS = SEL & ~(256 | 262144 | VERUS_PACKBUF | (J32 ? 131072 : 0));   /* bits that matter to the clhash rounds */
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	for (int l = 0; l < N; l++) {
 		unsigned char *b = L[l].buf;
@@ -70,10 +73,10 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	else
 #endif
 #if defined(__clang__) && __clang_major__ >= 15
-	/* S8 A53 default (one lane, CS 1152 | V23): keep the inner clhash out of line. Builds where LTO inlined it into
+	/* S8 A53 default (one lane, CS 1152 | V23, and its 32-bit journal form): keep the inner clhash out of line. Builds where LTO inlined it into
 	 * verus_scan_lanes ran ~2.6% more cycles per hash on the A53 at the same instruction count (job 0136,
 	 * deaa572 vs deaa572 + this); in today's builds LTO already keeps it separate, so this only pins that. */
-	if constexpr (N == 1 && CS == (1152 | VERUS_V23)) {
+	if constexpr (N == 1 && (CS == (1152 | VERUS_V23) || CS == (1152 | 65536 | VERUS_V23))) {
 		[[clang::noinline]] verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
 	} else
 #endif
@@ -109,7 +112,19 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 #endif
 #ifndef VERUS_ABL_NOFIX
 	constexpr bool SJ = (SEL & 128) && (SEL & 2048) && !(SEL & 131072);   /* selector journal */
-	if (SJ && (SEL & 262144))
+#if defined(__clang__) && __clang_major__ >= 15
+	/* j32: out of line, as LTO leaves the A53 default's _b4 restore, so that only the restore code differs from it */
+	if constexpr (J32 && (SEL & 131072)) {
+		for (int l = 0; l < N; l++) [[clang::noinline]] verus_fixkey_pristine_j32sh(L[l].fixrand, L[l].key, L[l].pristine);
+	} else if constexpr (J32) {
+		for (int l = 0; l < N; l++) [[clang::noinline]] verus_fixkey_pristine_j32(L[l].fixrand, L[l].key, L[l].pristine);
+	} else
+#endif
+	if (J32 && (SEL & 131072))
+		for (int l = 0; l < N; l++) verus_fixkey_pristine_j32sh(L[l].fixrand, L[l].key, L[l].pristine);
+	else if (J32)
+		for (int l = 0; l < N; l++) verus_fixkey_pristine_j32(L[l].fixrand, L[l].key, L[l].pristine);
+	else if (SJ && (SEL & 262144))
 		for (int l = 0; l < N; l++) verus_fixkey_pristine_sel_b4(L[l].fixrand, L[l].key, L[l].pristine);
 	else if (SJ)
 		for (int l = 0; l < N; l++) verus_fixkey_pristine_sel(L[l].fixrand, L[l].key, L[l].pristine);

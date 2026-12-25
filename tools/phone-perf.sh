@@ -42,7 +42,8 @@
 #   miner option bin=NAME: use ccminer-NAME as the binary for every run (all modes)
 #   SEL check (reviewer 2026-12-24, after 0119/0120 ran an old binary that took an unknown SEL as its default): every run
 #   compares the SEL the miner logs ("VerusHash 2.3, N nonces per step (SEL X)", else the first "Verus thread" line)
-#   with the SEL asked for: a number in sels, bin:NAME:N, or expectsel=N (for "default" / bin:NAME runs). A mismatch,
+#   with the SEL asked for: a number in sels, sN (VERUS_SEL1=N: the "single-nonce lane code, SEL N" line), bin:NAME:N,
+#   or expectsel=N (for "default" / bin:NAME runs; on an A53 / A55 core the single-nonce line counts). A mismatch,
 #   or no SEL in the log, prints "SEL CHECK FAILED" and ends the job with exit 1. expectbuild=SHA (7+ hex) also checks
 #   the build stamp termux-install writes after a successful build (ccminer-verus.commit; side builds: none, "unknown"). Each run prints "binary: PATH, built from SHA".
 # "per hash" uses the hashes of the measurement window itself: the miner reports its hash count every second
@@ -66,11 +67,15 @@ EXPECTSEL=""; EXPECTBUILD=""
 builtfrom() { # binary -> commit of its build stamp (termux-install writes BINARY.commit after a successful build), else "unknown"
 	local s="$1.commit"   # side builds (verus-sidebuild.sh): ccminer-NAME.commit holds COMMIT[+PATCH...]
 	if [ -s "$s" ] && ! [ "$1" -nt "$s" ]; then sed -E 's/^([0-9a-f]{7})[0-9a-f]*/\1/' "$s"; else echo "unknown (no build stamp: $(git -C "$(dirname "$1")" rev-parse --short=7 HEAD 2>/dev/null || echo '?') checked out)"; fi; }
-selcheck() { # want log label: 0 if the miner runs SEL want (or nothing is asked)
-	local want=$1 got
+selcheck() { # want log label [one]: 0 if the miner runs SEL want (or nothing is asked); one: a VERUS_SEL1 run, only the single-nonce line counts
+	local want=$1 got=""
 	[ -n "$want" ] || return 0
-	got=$(grep -m1 -oE 'VerusHash 2.3, [0-9]+ nonces? per step \(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
-	[ -n "$got" ] || got=$(grep -m1 -oE 'Verus thread .*\(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	if [ "${4:-}" != one ]; then
+		got=$(grep -m1 -oE 'VerusHash 2.3, [0-9]+ nonces? per step \(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+		[ -n "$got" ] || got=$(grep -m1 -oE 'Verus thread .*[2-9] nonce\(s\) per step.*\(SEL [0-9]+\)' "$2" | grep -oE '[0-9]+\)$' | tr -d ')')
+	fi
+	# single-nonce cores (A53, A55): "Verus thread N[ on cpu C]: single-nonce lane code, SEL X" (Astra round 4: check them too)
+	[ -n "$got" ] || got=$(grep -m1 -oE 'single-nonce lane code, SEL [0-9]+' "$2" | grep -oE '[0-9]+$')
 	if [ "$got" = "$want" ]; then echo "  SEL check: $3 runs SEL $got as asked"; return 0; fi
 	echo "SEL CHECK FAILED: $3 asked for SEL $want, the miner runs ${got:-no logged SEL}"; return 1; }
 SU=""
@@ -394,10 +399,10 @@ for cpu in $(echo "$CPUS" | tr ',' ' '); do
 		kill -0 "$MP" 2>/dev/null || { echo "$(ts) miner did not start on cpu$cpu:"; tail -5 "$LOG"; MP=""; continue; }
 		echo
 		BF=$(builtfrom "$RB"); WANT=""
-		case "$sel" in [0-9]*) WANT=$sel;; bin:*:*) WANT=$BSEL;; x3[0-9]*) WANT=${sel#x3};; default|bin:*) WANT=$EXPECTSEL;; esac
+		ONE=""; case "$sel" in [0-9]*) WANT=$sel;; bin:*:*) WANT=$BSEL;; x3[0-9]*) WANT=${sel#x3};; s[0-9]*) WANT=${sel#s}; ONE=one;; default|bin:*) WANT=$EXPECTSEL;; esac
 		echo "===== $(ts) cpu$cpu, VERUS_SEL=$sel$([ "$RB" != "$BIN" ] && echo " (${RB##*/})"): $(grep -m1 -oE 'Verus thread.*' "$LOG"); binary $RB, built from $BF; clock $(( $(cat $C/cpu$cpu/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )) of $(( $(cat $C/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 )) MHz; threads on cpus $(for t in /proc/$MP/task/*/stat; do awk '{print $39}' "$t" 2>/dev/null; done | sort -n | tr '\n' ' ')"
 		grep -E 'VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr' "$LOG" | sed -E 's/^.*(VERUS_BUFOFF=|VERUS_KEYPICK:|Verus addr)/  \1/'
-		if ! selcheck "$WANT" "$LOG" "cpu$cpu $sel" || { [ -n "$EXPECTBUILD" ] && case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") false;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF";; esac; }; then
+		if ! selcheck "$WANT" "$LOG" "cpu$cpu $sel" $ONE || { [ -n "$EXPECTBUILD" ] && case "$BF" in "$EXPECTBUILD"*|"${EXPECTBUILD:0:7}") false;; *) echo "BUILD CHECK FAILED: expected $EXPECTBUILD, binary built from $BF";; esac; }; then
 			kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; echo "$(ts) stopped: wrong binary or SEL"; exit 1; fi
 		case "$MODE" in stat|both)
 			P1MHZ=0; stat_pass "counters, pass 1" "$EV1" | tee "$TMPD/pass1.txt"

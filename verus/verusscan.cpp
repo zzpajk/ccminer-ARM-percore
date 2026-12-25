@@ -547,11 +547,12 @@ static inline bool verus_x4()
 /* VERUS_X5=0xMASK: five nonces per step (SEL 2467 form) on the CPUs in the mask; a 2.3 test, off by default */
 static inline bool verus_x5()
 {
-	static int env = -2; static unsigned long long mask = 0;
-	if (env == -2) { const char *e = getenv("VERUS_X5"); env = 0;
-		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; mask = strtoull(e + 2, &end, 16); if (!*end && mask) env = 1; }
-		if (env) applog(LOG_INFO, "VERUS_X5=0x%llx: five nonces per step on those CPUs (2.3 SEL 7552 / 2467)", mask); }
-	if (!env) return false;
+	/* C++11: initialised once, thread-safe (the old form set env 0 before it parsed the mask, so a worker could miss it) */
+	static const unsigned long long mask = [] { unsigned long long m = 0; const char *e = getenv("VERUS_X5");
+		if (e && e[0] == '0' && (e[1] == 'x' || e[1] == 'X') && e[2]) { char *end; m = strtoull(e + 2, &end, 16); if (*end) m = 0; }
+		if (m) applog(LOG_INFO, "VERUS_X5=0x%llx: five nonces per step on those CPUs (2.3 SEL 7552 / 2467)", m);
+		return m; }();
+	if (!mask) return false;
 	static __thread int t = -1;
 	if (t < 0) { const int cpu = sched_getcpu(); t = (cpu >= 0 && cpu < 64 && ((mask >> cpu) & 1)) ? 1 : 0; }
 	return t == 1;
@@ -628,9 +629,9 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 	 * block at N * 64 bytes instead of on the stack (the stack frame stays the same), to map L1d set conflicts */
 	__m128i (*keyLp)[VERUS_KEY_SIZE128 + 8] = keyL;
 	{
-		static int koff = -2;
-		if (koff == -2) { const char *e = getenv("VERUS_KOFF"); koff = (e && e[0]) ? atoi(e) : -1; if (koff > 127) koff = 127;
-			if (koff >= 0) applog(LOG_INFO, "VERUS_KOFF=%d: extra lanes' key copies at heap offset %d bytes (mod 4096: %d)", koff, koff * 64, (koff * 64) % 4096); }
+		static const int koff = [] { const char *e = getenv("VERUS_KOFF"); int k = (e && e[0]) ? atoi(e) : -1; if (k > 127) k = 127;   /* once, thread-safe */
+			if (k >= 0) applog(LOG_INFO, "VERUS_KOFF=%d: extra lanes' key copies at heap offset %d bytes (mod 4096: %d)", k, k * 64, (k * 64) % 4096);
+			return k; }();
 		static __thread unsigned char *kmem = NULL;
 		if (koff >= 0 && !kmem && posix_memalign((void **)&kmem, 4096, sizeof(keyL) + 8192)) kmem = NULL;
 		if (koff >= 0 && kmem) keyLp = (__m128i (*)[VERUS_KEY_SIZE128 + 8])(kmem + koff * 64);
@@ -978,9 +979,9 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		/* testing aid BUFALIGN (2026-12-21): VERUS_BUFOFF=N (0-4032) moves the hashed 64-byte buffer (the first lane's,
 		 * and the A53's only lane) from this stack frame to byte N of a 4 KB-aligned per-thread heap block. The
 		 * hashing code is the same: it only gets another pointer. Unset: the stack buffer, as before. */
-		static int bufoff = -2;
-		if (bufoff == -2) { const char *e = getenv("VERUS_BUFOFF"); bufoff = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : -1; if (bufoff > 4032) bufoff = 4032;
-			if (bufoff >= 0) applog(LOG_INFO, "VERUS_BUFOFF=%d: hashed buffer at heap offset %d (mod 16 %d, mod 64 %d, mod 128 %d)", bufoff, bufoff, bufoff & 15, bufoff & 63, bufoff & 127); }
+		static const int bufoff = [] { const char *e = getenv("VERUS_BUFOFF"); int b = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : -1; if (b > 4032) b = 4032;   /* once, thread-safe */
+			if (b >= 0) applog(LOG_INFO, "VERUS_BUFOFF=%d: hashed buffer at heap offset %d (mod 16 %d, mod 64 %d, mod 128 %d)", b, b, b & 15, b & 63, b & 127);
+			return b; }();
 		static __thread unsigned char *bmem = NULL;
 		if (bufoff >= 0 && !bmem && posix_memalign((void **)&bmem, 4096, 4096)) bmem = NULL;
 		if (bufoff >= 0 && bmem) { blockhash_half = bmem + bufoff; memcpy(blockhash_half, blockhash_stk, 64); }
@@ -1202,10 +1203,15 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 	{
 		/* testing aid: VERUS_SEL1=N runs single-nonce cores through the two-nonce round code with one lane
 		 * and SEL N (128 = journal-free, i.e. the same algorithm as the default single-nonce loop) */
-		static int sel1 = -2;
-		if (sel1 == -2) { const char *e = getenv("VERUS_SEL1"); sel1 = -1; if (e && e[0]) { char *end; long x = strtol(e, &end, 10);
-			if (!*end && (x == 787584 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304)) sel1 = (int)x;
-			else if (!*end && x == 0) sel1 = -3; } }   /* VERUS_SEL1=0: always the plain single-nonce loop */
+		/* read once, before any worker uses it (C++11: thread-safe). The old "static int sel1 = -2" set -1 before it
+		 * parsed the value, so a worker that started at that moment ran the core's default instead (Astra round 4) */
+		static const int sel1 = [] {
+			const char *e = getenv("VERUS_SEL1"); char *end;
+			if (!e || !e[0]) return -1;
+			const long x = strtol(e, &end, 10);
+			if (*end) return -1;
+			if (x == 0) return -3;   /* VERUS_SEL1=0: always the plain single-nonce loop */
+			return (x == 787584 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 328832 || x == 459904 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
 		/* Cortex-A53: one lane through the lane code with fold (1152) instead of the plain loop. S8, one
@@ -1223,7 +1229,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		 * 100 fewer instructions per hash; nothing beats 1152 + batch by more than noise. */
 #endif
 		if (use1 >= 0) {
-			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d: single-nonce lane code, SEL %d%s", thr_id, use1, use1 >= 1024 ? " (fold)" : ""); } }
+			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d on cpu %d: single-nonce lane code, SEL %d%s", thr_id, sched_getcpu(), use1, use1 >= 1024 ? " (fold)" : ""); } }
 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
 				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
 			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL = off: the keys stay on the stack */
@@ -1235,6 +1241,8 @@ one_again:
 				case 396416: verus_scan_lanes<396416 | VERUS_V23, 1>(&c); break;
 				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
 				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
+				case 328832: verus_scan_lanes<328832 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + 32-bit journal (SEL bit 16) */
+				case 459904: verus_scan_lanes<459904 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, restore with the index shifted first (bit 17) */
 				case 17040512: verus_scan_lanes<17040512 | VERUS_V23, 1>(&c); break;
 				case 33817728: verus_scan_lanes<33817728 | VERUS_V23, 1>(&c); break;
 				case 537134208: verus_scan_lanes<537134208 | VERUS_V23, 1>(&c); break;

@@ -5,8 +5,9 @@
  * The miner's A53 restore (verus_fixkey_pristine_b4, or the dropped j32 aid) copies 64 16-byte key positions from the
  * pristine key back into the working key: 128 16-byte accesses at scattered positions, ~290 cycles per hash in perf
  * record (s8-e22501 0222). Here the same work runs alone, with hot buffers (8 KB key + 8 KB pristine, 64-byte aligned)
- * and the same scattered positions for every variant: 4096 journals of 32 rounds x two 32-bit positions (0..511,
- * uniform), cycled through. Every variant reads its positions from the journal with LDP W (32 per restore):
+ * and the same scattered positions for every variant: 16 journals of 32 rounds x two 32-bit positions (0..511,
+ * uniform), cycled through, so the journals stay in L1 as the hash's own journal does (4 KB; a first version with 1 MB of
+ * journals streamed them from memory, ~250 cycles per restore for the journal reads alone). Every variant reads its positions from the journal with LDP W (32 per restore):
  *   idx      the 32 journal LDPs only
  *   load     + 64 LDR Q [pristine, idx, lsl #4] into 16 rotating registers (independent destinations, no stores)
  *   store    + 64 STR Q [key, idx, lsl #4] from 16 registers that are ready (no loads)
@@ -30,7 +31,7 @@
 #if !defined(__aarch64__)
 int main(void) { puts("a53restore: AArch64 only"); return 1; }
 #else
-/* every function: x0 = journals, x1 = number of restores, x2 = key, x3 = pristine; journal j = x0 + 256 * (i & 4095) */
+/* every function: x0 = journals, x1 = number of restores, x2 = key, x3 = pristine; journal j = x0 + 256 * (i & 15) */
 #define RS_DECL(n) uint64_t rs_##n(const uint32_t *j, uint64_t n, void *key, const void *pristine);
 RS_DECL(empty) RS_DECL(idx) RS_DECL(load) RS_DECL(store) RS_DECL(b1) RS_DECL(b2) RS_DECL(b4) RS_DECL(b8) RS_DECL(b12) RS_DECL(b16)
 
@@ -51,7 +52,7 @@ __asm__(
 "	str x23, [sp, #96]\n"
 "	mov x4, x1\n"
 "	mov x5, x0\n"
-"	add x6, x0, #(4096 * 256)\n"
+"	add x6, x0, #(16 * 256)\n"
 "	.p2align 6\n"
 "1:\n"
 "	.endm\n"
@@ -302,7 +303,7 @@ __asm__(
 #define RS_N 1000000
 #define RS_ROUNDS 6
 #endif
-enum { N = RS_N, ROUNDS = RS_ROUNDS, NJ = 4096 };
+enum { N = RS_N, ROUNDS = RS_ROUNDS, NJ = 16 };
 typedef uint64_t (*rsf)(const uint32_t *, uint64_t, void *, const void *);
 static const rsf F[] = { rs_empty, rs_idx, rs_load, rs_store, rs_b1, rs_b2, rs_b4, rs_b8, rs_b12, rs_b16 };
 static const char *const FN[] = { "empty", "idx", "load", "store", "b1", "b2", "b4", "b8", "b12", "b16" };
@@ -326,7 +327,7 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 8192; i++) { pri[i] = (uint8_t)(i * 131 + 7); key[i] = 0; }
 	/* check: every complete restore must leave the key equal to the pristine copy at the positions of the journals it ran */
 	for (int f = 4; f < NF; f++) {
-		memset(key, 0, 8192); F[f](jr, NJ, key, pri);
+		memset(key, 0, 8192); F[f](jr, NJ, key, pri);   /* one pass over the 16 journals */
 		int bad = 0; for (int i = 0; i < NJ * 64; i++) if (memcmp(key + 16 * jr[i], pri + 16 * jr[i], 16)) bad++;
 		if (bad) { printf("a53restore: %s restored %d positions wrong\n", FN[f], bad); return 1; }
 	}

@@ -1048,17 +1048,25 @@ FORCE_INLINE uint64_t verus_rr_index(uint64_t selector)
  * SEL bit 27 with bit 25 ("TP"): the bodies take the two key positions (p, q) and the chains' row offset (r, bytes)
  * from the round end instead of extracting them again after the jump: case 0x10 and the chains start their key and
  * row loads one ADD after the jump (the UBFX -> ADD -> LDP start waited ~3 cycles more in the 0254 samples). */
-template<bool INC, bool RC, bool TP>
+/* SEL bit 22 with bits 25-27 ("RX", S8 max-effort pass 2026-12-26): the case-table index in one instruction. The round
+ * end above builds sel[4:0] | sel[63:61] << 5 with LSR then BFXIL; AND with a rotated register gives
+ * sel[63:61] | sel[4:0] << 3 in one step (m = 255), and the table is stored in that order (tabx). In the a53fuse test
+ * with the miner's own bodies (job 0270) that saved 0.36 cycles per round on the S8's A53. The constant is set in the
+ * asm, in the selector move's shadow: as an input, clang sets it before the selector move of every round (it has no
+ * register to keep it in across the bodies). Bit 22's meaning in the rounds (the FMOV remainder, a 2026-11-30 test)
+ * is never used by these forms. */
+template<bool INC, bool RC, bool TP, bool RX = false>
 FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const void *const *tab, uint64_t &selv,
 		__m128i &kx, __m128i &ky, const void *&tgt, uint64_t &i, __m128i &rcv, uint64_t &p, uint64_t &q, uint64_t &r)
 {
+	static_assert(!RX || (RC && TP), "rows in registers: bit 22 needs bits 26 and 27");
 #if defined(__aarch64__)
-	uint64_t ix, j;
-#define VERUS_RR_TAIL_T(inc, ins, tpi) "fmov %[s], %d[a]\n\t" inc \
-		"lsr %[ix], %[s], #56\n\t" \
+	uint64_t ix, j, m;
+#define VERUS_RR_TAIL_X(inc, ins, tpi, ix0, ix1, ix2) "fmov %[s], %d[a]\n\t" ix0 inc \
+		ix1 \
 		"ubfx %[p], %[s], #5, #9\n\t" \
 		"ubfx %[q], %[s], #32, #9\n\t" ins \
-		"bfxil %[ix], %[s], #0, #5\n\t" tpi \
+		ix2 tpi \
 		"ldr %q[kx], [%[rs], %[p], lsl #4]\n\t" \
 		"ldr %[t], [%[tab], %[ix], lsl #3]\n\t" \
 		"ldr %q[ky], [%[rs], %[q], lsl #4]"
@@ -1068,7 +1076,12 @@ FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const voi
 #define VERUS_RR_TAIL_RCA "add %[j], %[i], #2\n\tadd %[i], %[i], #1\n\t"
 #define VERUS_RR_TAIL_RCI "mov %[rc].d[0], %[j]\n\t"
 #define VERUS_RR_TAIL_TPI "ubfiz %[r], %[s], #6, #2\n\t"
-	if (!INC) {
+#define VERUS_RR_TAIL_T(inc, ins, tpi) VERUS_RR_TAIL_X(inc, ins, tpi, "", "lsr %[ix], %[s], #56\n\t", "bfxil %[ix], %[s], #0, #5\n\t")
+#define VERUS_RR_TAIL_R(inc, ins, tpi) VERUS_RR_TAIL_X(inc, ins, tpi, "mov %[m], #255\n\t", "and %[ix], %[m], %[s], ror #61\n\t", "")
+	if (RX && !INC) __asm__(VERUS_RR_TAIL_R("", "", VERUS_RR_TAIL_TPI) : VERUS_RR_TAIL_O, [r] "=&r"(r), [m] "=&r"(m) : VERUS_RR_TAIL_I);
+	else if (RX) __asm__(VERUS_RR_TAIL_R(VERUS_RR_TAIL_RCA, VERUS_RR_TAIL_RCI, VERUS_RR_TAIL_TPI)
+		: VERUS_RR_TAIL_O, [j] "=&r"(j), [rc] "+w"(rcv), [r] "=&r"(r), [m] "=&r"(m) : VERUS_RR_TAIL_I);
+	else if (!INC) {
 		if (TP) __asm__(VERUS_RR_TAIL_T("", "", VERUS_RR_TAIL_TPI) : VERUS_RR_TAIL_O, [r] "=&r"(r) : VERUS_RR_TAIL_I);
 		else __asm__(VERUS_RR_TAIL_T("", "", "") : VERUS_RR_TAIL_O : VERUS_RR_TAIL_I);
 	} else if (RC && TP) __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_RCA, VERUS_RR_TAIL_RCI, VERUS_RR_TAIL_TPI)
@@ -1077,7 +1090,9 @@ FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const voi
 		: VERUS_RR_TAIL_O, [j] "=&r"(j), [rc] "+w"(rcv) : VERUS_RR_TAIL_I);
 	else if (TP) __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_INC, "", VERUS_RR_TAIL_TPI) : VERUS_RR_TAIL_O, [r] "=&r"(r) : VERUS_RR_TAIL_I);
 	else __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_INC, "", "") : VERUS_RR_TAIL_O : VERUS_RR_TAIL_I);
-	(void)j;
+	(void)j; (void)m;
+#undef VERUS_RR_TAIL_X
+#undef VERUS_RR_TAIL_R
 #undef VERUS_RR_TAIL_T
 #undef VERUS_RR_TAIL_O
 #undef VERUS_RR_TAIL_I
@@ -1093,7 +1108,7 @@ FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const voi
 	if (TP) r = (selv & 3) << 6;
 	kx = _mm_load_si128_emu(rs + p);
 	ky = _mm_load_si128_emu(rs + q);
-	tgt = tab[verus_rr_index(selv)];
+	tgt = tab[RX ? (((selv & 31) << 3) | (selv >> 61)) : verus_rr_index(selv)];
 #endif
 }
 typedef uint64_t __attribute__((may_alias)) verus_u64_alias;
@@ -2237,7 +2252,10 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 	 * meanings are never used by these forms. */
 	constexpr bool TL = (SEL & VERUS_R18) != 0, RCT = (SEL & VERUS_R18T) != 0, TPF = (SEL & VERUS_R18S) != 0;
 	static_assert(!(RCT || TPF) || TL, "rows in registers: bits 26 and 27 need bit 25");
-	constexpr int TS = ((SEL | 4096) & ~(8192 | 16384 | 32768 | 2097152 | VERUS_R18 | VERUS_R18T | VERUS_R18S)) | (RCT ? VERUS_V23RC : 0);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
+	/* SEL bit 22 (4194304) here, with bits 25-27: the case-table index in one instruction (RX, verus_rr_tail) */
+	constexpr bool RX = (SEL & 4194304) != 0;
+	static_assert(!RX || (TL && RCT && TPF), "rows in registers: bit 22 needs bits 25, 26 and 27");
+	constexpr int TS = ((SEL | 4096) & ~(8192 | 16384 | 32768 | 2097152 | 4194304 | VERUS_R18 | VERUS_R18T | VERUS_R18S)) | (RCT ? VERUS_V23RC : 0);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
 	/* SEL bit 15 (32768) here: case 0x18's remainder one chain step later (DREM, verus_g18_chain); bit 21 (2097152) with
 	 * it: that chain's dividends from integer loads (DGPR). Their meanings elsewhere (the early divide, the early
 	 * *prandex load) are never used by these forms. */
@@ -2280,10 +2298,22 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 		&&verus_rr_0_0, &&verus_rr_0_1, &&verus_rr_0_2, &&verus_rr_0_3, &&verus_rr_1_0, &&verus_rr_1_1, &&verus_rr_1_2, &&verus_rr_1_3, &&verus_rr_2_0, &&verus_rr_2_1, &&verus_rr_2_2, &&verus_rr_2_3, &&verus_rr_3_0, &&verus_rr_3_1, &&verus_rr_3_2, &&verus_rr_3_3, &&verus_rr_4_0, &&verus_rr_4_1, &&verus_rr_4_2, &&verus_rr_4_3, &&verus_rr_c45, &&verus_rr_c45, &&verus_rr_c45, &&verus_rr_c45, &&verus_rr_c46, &&verus_rr_c46, &&verus_rr_c46, &&verus_rr_c46, &&verus_rr_7_0, &&verus_rr_7_1, &&verus_rr_7_2, &&verus_rr_7_3,
 		&&verus_rr_0_0, &&verus_rr_0_1, &&verus_rr_0_2, &&verus_rr_0_3, &&verus_rr_1_0, &&verus_rr_1_1, &&verus_rr_1_2, &&verus_rr_1_3, &&verus_rr_2_0, &&verus_rr_2_1, &&verus_rr_2_2, &&verus_rr_2_3, &&verus_rr_3_0, &&verus_rr_3_1, &&verus_rr_3_2, &&verus_rr_3_3, &&verus_rr_4_0, &&verus_rr_4_1, &&verus_rr_4_2, &&verus_rr_4_3, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_7_0, &&verus_rr_7_1, &&verus_rr_7_2, &&verus_rr_7_3,
 		&&verus_rr_0_0, &&verus_rr_0_1, &&verus_rr_0_2, &&verus_rr_0_3, &&verus_rr_1_0, &&verus_rr_1_1, &&verus_rr_1_2, &&verus_rr_1_3, &&verus_rr_2_0, &&verus_rr_2_1, &&verus_rr_2_2, &&verus_rr_2_3, &&verus_rr_3_0, &&verus_rr_3_1, &&verus_rr_3_2, &&verus_rr_3_3, &&verus_rr_4_0, &&verus_rr_4_1, &&verus_rr_4_2, &&verus_rr_4_3, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_7_0, &&verus_rr_7_1, &&verus_rr_7_2, &&verus_rr_7_3 };
+	/* RX: the same table in the order of sel[63:61] | sel[4:0] << 3 */
+#define VERUS_RR_X8(l) &&l, &&l, &&l, &&l, &&l, &&l, &&l, &&l
+#define VERUS_RR_X4(c) VERUS_RR_X8(verus_rr_##c##_0), VERUS_RR_X8(verus_rr_##c##_1), VERUS_RR_X8(verus_rr_##c##_2), VERUS_RR_X8(verus_rr_##c##_3)
+#define VERUS_RR_X5 &&verus_rr_c5, &&verus_rr_c13, &&verus_rr_c21, &&verus_rr_c29, &&verus_rr_c37, &&verus_rr_c45, &&verus_rr_c53, &&verus_rr_c61
+#define VERUS_RR_X6 &&verus_rr_c6, &&verus_rr_c14, &&verus_rr_c22, &&verus_rr_c30, &&verus_rr_c38, &&verus_rr_c46, &&verus_rr_c54, &&verus_rr_c62
+	static const void *const tabx[256] = { VERUS_RR_X4(0), VERUS_RR_X4(1), VERUS_RR_X4(2), VERUS_RR_X4(3), VERUS_RR_X4(4),
+		VERUS_RR_X5, VERUS_RR_X5, VERUS_RR_X5, VERUS_RR_X5, VERUS_RR_X6, VERUS_RR_X6, VERUS_RR_X6, VERUS_RR_X6, VERUS_RR_X4(7) };
+#undef VERUS_RR_X8
+#undef VERUS_RR_X4
+#undef VERUS_RR_X5
+#undef VERUS_RR_X6
+	const void *const *const tabu = RX ? tabx : tab;
 	uint64_t i = 0, selv;
 	__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });   /* RCT: round 0's constant */
 	uint64_t tp = 0, tq = 0, tr = 0;   /* TPF: the key positions and the row offset from the round end */
-#define VERUS_RR_TAIL(inc) { const void *tgt_; verus_rr_tail<inc, RCT, TPF>(acc, rs, tab, selv, kx, ky, tgt_, i, rcv, tp, tq, tr); goto *tgt_; }
+#define VERUS_RR_TAIL(inc) { const void *tgt_; verus_rr_tail<inc, RCT, TPF, RX>(acc, rs, tabu, selv, kx, ky, tgt_, i, rcv, tp, tq, tr); goto *tgt_; }
 #define VERUS_RR_NEXT { if (TL) VERUS_RR_TAIL(false) \
 	selv = (uint64_t)_mm_cvtsi128_si64_emu(acc); \
 	if (PK) { kx = _mm_load_si128_emu(rs + ((selv >> 5) & keyMask)); ky = _mm_load_si128_emu(rs + ((selv >> 32) & keyMask)); } \
@@ -2780,6 +2810,8 @@ template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=252622536 (with the b8 restore): 118404808 + the key positions and the chains' row offset from the round end, case 0x10's first key from the preload (SEL bit 27) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_R18S | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=256816840 (with the b8 restore): 252622536 + the case-table index in one instruction (SEL bit 22) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_R18S | 4194304 | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(6)
 /* piece 6 (verus_clhash_part6.cpp): every function here is tuned for the Cortex-A55 (VERUS_RRT55) */

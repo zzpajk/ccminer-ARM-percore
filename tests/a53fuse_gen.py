@@ -20,7 +20,8 @@ divide and its coin-toss branch, 1 is AES). Variants, one pass = 32 rounds of ea
   onem, fusedm   the same rows loaded inside the bodies instead, where a compiler puts them (words 0 / 1 at the top,
          words 2 / 3 before the 2.3 step); onem is close to the miner's rows-from-memory form 263296
   onex, onex2    one with the case-table index in one instruction (AND with a rotated register) and the table in that
-         order; onex2 also loads the jump target before the first key
+         order; onex2 also loads the jump target before the first key; onex3 / onex4 set the AND's constant every round
+         (as clang does in the miner), after / before the selector move
 Each pass is one hash: it starts with a nonce (the pass counter times a constant into each lane's accumulator) and
 ends with the key restore (the 64 entries it wrote back from the pristine key, which both lanes share, as in the
 miner); without both the cases fell into a short cycle after a few hundred passes, which the A53's branch predictor
@@ -568,9 +569,13 @@ RMB2 = "ldp q6, q7, [x23, #544]"
 # with LSR then BFXIL (the BFXIL waits ~2 cycles for the LSR, the table load ~3 for the BFXIL); AND with a rotated
 # register gives sel[63:61] | sel[4:0] << 3 in one step (x14 = 255), with the 256-entry table in that order. onex2
 # also sends the table load out before the first key load.
-def rotated_index(asm, early):
+def rotated_index(asm, early, mov=None):
+    """mov: the constant set every round, as a compiler does with too few registers: "before" the selector move or
+    "after" it, in its shadow (onex4 / onex3)"""
     out = []
     for x in asm:
+        if x == "fmov x2, d20" and mov == "before": out.append("mov x14, #255")
+        if x == "fmov x2, d20" and mov == "after": out += [x, "mov x14, #255"]; continue
         if x == "lsr x4, x2, #56": x = "and x4, x14, x2, ror #61"
         if x == "bfxil x4, x2, #0, #5": continue
         if early and x == "ldr x7, [x12, x4, lsl #3]": continue
@@ -593,7 +598,7 @@ def func(name, mode):
     p = name
     asm = [".arch_extension crypto"]
     rl, ml = mode in ("oner", "fusedr"), mode in ("onem", "fusedm")
-    rx = {"onex": 1, "onex2": 2}.get(mode, 0)
+    rx = {"onex": 1, "onex2": 2, "onex3": 3, "onex4": 4}.get(mode, 0)
     if rl or ml: mode = mode[:-1]
     if rx: mode = "one"
     lanes = 1 if mode in ("one", "rest1") else 2
@@ -606,7 +611,7 @@ def func(name, mode):
         for c in KINDS: asm += exact(c, f"{p}_c{c}", f"{p}_done", ml=ml)
         tabs = [(f"{p}_tab", [f"{p}_c{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
         if rx:
-            asm = rotated_index(asm, rx == 2)
+            asm = rotated_index(asm, rx == 2, {3: "after", 4: "before"}.get(rx))
             asm.insert(asm.index(f"{p}_pass:"), "mov x14, #255")
             tabs = [(f"{p}_tab", [f"{p}_c{CASEMAP[(i >> 5) & 7]}" for i in range(256)])]
     elif mode == "seq":
@@ -652,9 +657,9 @@ def func(name, mode):
 }}"""
 
 
-VARS = ["rest1", "rest2", "one", "oner", "onem", "seq", "pair", "fused", "fusedr", "fusedm", "onex", "onex2"]
+VARS = ["rest1", "rest2", "one", "oner", "onem", "seq", "pair", "fused", "fusedr", "fusedm", "onex", "onex2", "onex3", "onex4"]
 UNITS = {"rest1": 32, "rest2": 64, "one": 32, "oner": 32, "onem": 32, "seq": 64, "pair": 64, "fused": 64, "fusedr": 64,
-         "fusedm": 64, "onex": 32, "onex2": 32}
+         "fusedm": 64, "onex": 32, "onex2": 32, "onex3": 32, "onex4": 32}
 
 
 out = []
@@ -784,15 +789,16 @@ int main(int argc, char **argv)
 		/* net of the pass overhead (nonce and key restore): rest1 for one lane, rest2 for two */
 		const double r1 = m[0][I_REST1], r2 = m[0][I_REST2], one = m[0][I_ONE] - r1, sq = m[0][I_SEQ] - r2,
 			pr = m[0][I_PAIR] - r2, fu = m[0][I_FUSED] - r2, oner = m[0][I_ONER] - r1, fur = m[0][I_FUSEDR] - r2,
-			onem = m[0][I_ONEM] - r1, fum = m[0][I_FUSEDM] - r2, ox = m[0][I_ONEX] - r1, ox2 = m[0][I_ONEX2] - r1;
+			onem = m[0][I_ONEM] - r1, fum = m[0][I_FUSEDM] - r2, ox = m[0][I_ONEX] - r1, ox2 = m[0][I_ONEX2] - r1,
+			ox3 = m[0][I_ONEX3] - r1, ox4 = m[0][I_ONEX4] - r1;
 		printf("a53fuse cpu%d: rounds only (net of the restore): one lane %.2f, two lanes in turn %.2f, pair jump %.2f, fused pair %.2f cycles per lane-round: %+.1f%% / %+.1f%% / %+.1f%% vs one lane\n",
 			cpu, one, sq, pr, fu, 100.0 * (sq / one - 1), 100.0 * (pr / one - 1), 100.0 * (fu / one - 1));
 		printf("a53fuse cpu%d: rows loaded every round (net of the restore): one lane %.2f (%+.2f), fused pair %.2f (%+.2f): the fused pair with its rows from memory %+.1f%% vs one lane with its rows in registers\n",
 			cpu, oner, oner - one, fur, fur - fu, 100.0 * (fur / one - 1));
 		printf("a53fuse cpu%d: rows loaded in the bodies (net of the restore): one lane %.2f (%+.2f), fused pair %.2f (%+.2f): the fused pair with its rows from memory %+.1f%% vs one lane with its rows in registers\n",
 			cpu, onem, onem - one, fum, fum - fu, 100.0 * (fum / one - 1));
-		printf("a53fuse cpu%d: case-table index in one instruction (net of the restore): one lane %.2f (%+.2f), with the table load first %.2f (%+.2f) cycles per round\n",
-			cpu, ox, ox - one, ox2, ox2 - one);
+		printf("a53fuse cpu%d: case-table index in one instruction (net of the restore): one lane %.2f (%+.2f), with the table load first %.2f (%+.2f), with its constant set every round after the selector move %.2f (%+.2f) or before it %.2f (%+.2f) cycles per round\n",
+			cpu, ox, ox - one, ox2, ox2 - one, ox3, ox3 - one, ox4, ox4 - one);
 		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f (%+.1f%%), with its rows loaded at the round end %.2f (%+.1f%%) or in the bodies %.2f (%+.1f%%) cycles per lane-round\n",
 			cpu, m[0][I_ONE], m[0][I_FUSED], 100.0 * (m[0][I_FUSED] / m[0][I_ONE] - 1), m[0][I_FUSEDR], 100.0 * (m[0][I_FUSEDR] / m[0][I_ONE] - 1),
 			m[0][I_FUSEDM], 100.0 * (m[0][I_FUSEDM] / m[0][I_ONE] - 1));

@@ -40,6 +40,14 @@ uint64_t verusclhash_port2_3_nojournal_pre(void * random, const unsigned char bu
  * (nonce | source | source[0]) are written with two 16-byte vector stores, before and after the clhash, instead of
  * 8 / 1-byte pieces that the following Haraka vector load has to gather. Not a clhash bit (Verus2hash_xN only). */
 #define VERUS_PACKBUF 1073741824
+/* SEL bit 8 (256) with ONE lane, testing aid "defer" (S8 plan step 6, 2026-12-26): no separate key restore. Two working
+ * keys take turns: while a nonce hashes with one, its clhash puts back, two positions per round, the positions that the
+ * previous nonce changed in the other key, from the pristine copy, with 64-bit integer loads and stores (these pair with
+ * the round's NEON work on the in-order Cortex-A53; a 128-bit load holds issue ~2 cycles, tests/a53load.c). The scan
+ * (verus_scan_lanes) keeps the two keys and their journals and restores the last key when it stops. Needs bit 128,
+ * 2.3 only. VERUS_SEL1=263552 = the A53's 263296 + defer; 394624 adds bit 17, which puts the loads and stores in front
+ * of each round instead of after its 2.3 step. With two or more lanes bit 8 is the paired Haraka512. */
+#define VERUS_DEFER 256
 /* variant "pristine": undo one hash's key mutations by copying the touched positions back from an
  * unmodified copy of the key. Order does not matter (every touched position gets its original value). */
 static inline void verus_fixkey_pristine(const uint16_t * __restrict fixrand, const uint16_t * __restrict fixrandex,

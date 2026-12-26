@@ -611,6 +611,7 @@ struct verus_scan_ctx {
 	uint8_t *nonceSpace; uint8_t *full_data; uint8_t *sol_data; uint32_t Htarg; uint32_t *vhash;
 	__m128i *data_key; uint16_t *fixrand; uint16_t *fixrandex; __m128i *gp; __m128i *gpx;
 	uint8_t *blockhash_half; struct timeval tv_start; const __m128i *pristine; bool v23;
+	__m128i *key2; uint16_t *jdefer;   /* defer (one lane, VERUS_DEFER): second working key and the two journals; NULL = on the scan's stack */
 };
 
 /* variants x2/x3/x4/auto: VERUS_LANES nonces per iteration, each lane with its own key copy (see verus_x2.h). */
@@ -646,6 +647,22 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 		memcpy(halfL[l - 1], c->blockhash_half, 64);
 		L[l] = (struct verus_lane){ keyLp[l - 1], fixrandL[l - 1], fixrandexL[l - 1], gpL[l - 1], gpxL[l - 1], halfL[l - 1], c->pristine };
 	}
+	/* defer (VERUS_DEFER, one lane, verus_x2.h): two working keys in turn, the second a fresh copy of the pristine key.
+	 * Each nonce's clhash puts back the other key at the positions of that key's journal (72 entries each: 32 fixrand,
+	 * 32 fixrandex, 2 that the clhash reads ahead). The first nonce's other journal is all zeros (position 0 of a pristine
+	 * key: no change). The key of the last nonce is put back when the scan stops, and before a full check. */
+	constexpr bool DEFER = NLT == 1 && (SEL & VERUS_DEFER) && (SEL & 128) && (SEL & VERUS_V23);
+	enum { JDN = 72 };
+	alignas(64) uint16_t jdL[2 * JDN];
+	__m128i *dk[2] = { c->data_key, c->data_key };
+	uint16_t *dj = jdL;
+	int da = 0;
+	if (DEFER) {
+		dk[1] = c->key2 ? c->key2 : keyLp[0];
+		if (c->jdefer) dj = c->jdefer;
+		memcpy(dk[1], c->pristine, VERUS_KEY_SIZE128 * sizeof(__m128i));
+		memset(dj, 0, 2 * JDN * sizeof(uint16_t));
+	}
 	uint8_t nonceL[NLT][15];
 	uint32_t vh[NLT][8];
 	unsigned char *hp[NLT]; const unsigned char *np[NLT];
@@ -659,11 +676,16 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 			((uint32_t *)(&nonceL[l][11]))[0] = nonce_buf + l;
 		}
 
+		if (DEFER) {
+			L[0].key = dk[da]; L[0].fixrand = dj + JDN * da; L[0].fixrandex = dj + JDN * da + 32;
+			L[0].gp = dk[da ^ 1]; L[0].gpx = (__m128i *)(dj + JDN * (da ^ 1));
+		}
 		constexpr int S0 = SEL & ~VERUS_V23;
 		Verus2hash_xN<NLT, ((NLT <= 2 || (NLT == 3 && (S0 == 3456 || S0 == 265600 || S0 == 419 || S0 == 2467 || ((SEL & VERUS_V23) && (S0 == 2465 || S0 == 417)))) || (NLT == 4 && (SEL & VERUS_V23) && (S0 == 419 || S0 == 2467)) || (NLT == 5 && (SEL & VERUS_V23) && S0 == 2467)) ? SEL : 0)>(hp, L, np);   /* 3/4 lanes: only these values are instantiated */
 
 		for (int lane = 0; lane < NL; lane++) {
 			if (vh[lane][7] <= Htarg) {
+				if (DEFER) verus_fixkey_pristine(L[0].fixrand, L[0].fixrandex, L[0].key, c->pristine);   /* both keys pristine again */
 				((uint32_t *)(&nonceSpace[11]))[0] = nonce_buf + lane;
 				uint32_t full[8];
 				int ok = verus_full_check(full, c->blockhash_half, nonceSpace, c->data_key, work->target, vh[lane][7], (SEL & VERUS_V23) != 0);
@@ -683,6 +705,7 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 				return;
 			}
 		}
+		if (DEFER) da ^= 1;
 		if ( __builtin_expect ( (uint64_t)throughput + (uint64_t)nonce_buf >= (uint64_t)c->max_nonce, 0) )
 			break;
 		nonce_buf += throughput;
@@ -692,6 +715,7 @@ static __attribute__((noinline)) void verus_scan_lanes(struct verus_scan_ctx *c)
 				break;
 		}
 	} while (!work_restart[c->thr_id].restart);
+	if (DEFER) verus_fixkey_pristine(dj + JDN * (da ^ 1), dj + JDN * (da ^ 1) + 32, dk[da ^ 1], c->pristine);   /* the last nonce's key */
 }
 
 #ifdef VERUS_PRISTINE
@@ -721,6 +745,9 @@ struct verus_keypick {
 	 * With only the two keys moved, three pages each, clean placements ran ~8 cycles per hash behind clean stack
 	 * placements at the same L1 misses (s8-4e4f34 0072, s8-9b3502 0067), probably from the extra pages (TLB). */
 	enum { KEYB = VERUS_KEY_SIZE128 * 16, PRI = KEYB, BUF = 2 * KEYB, FR = BUF + 64, FRX = FR + 256, PAGES = 5, BLOCK = PAGES * 4096, NONCES = 16384, ROUNDS = 6, MAXN = 32 };
+	/* defer (VERUS_DEFER, one lane): seven pages, the same five plus the second working key and the two journals */
+	enum { K2 = FRX + 64, JD = K2 + KEYB, DPAGES = 7 };
+	int pages;                           /* PAGES, or DPAGES for defer */
 	int n, state, tries;                 /* state: 0 = to probe, 1 = decided */
 	int at, round, use;                  /* place in use now: 0 = the stack, 1..n = block */
 	unsigned char *block[MAXN + 1], *pad; size_t padlen;
@@ -732,11 +759,11 @@ struct verus_keypick {
 static uint64_t verus_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 static void verus_keypick_free(struct verus_keypick *k, int keep)
 {
-	for (int i = 1; i <= k->n; i++) if (i != keep && k->block[i]) { munmap(k->block[i], verus_keypick::BLOCK); k->block[i] = NULL; }
+	for (int i = 1; i <= k->n; i++) if (i != keep && k->block[i]) { munmap(k->block[i], (size_t)k->pages * 4096); k->block[i] = NULL; }
 	if (k->pad) { munmap(k->pad, k->padlen); k->pad = NULL; }
 	free(k->probe); k->probe = NULL;
 }
-static struct verus_keypick *verus_keypick_get(int thr_id)
+static struct verus_keypick *verus_keypick_get(int thr_id, bool defer = false)
 {
 	enum { PACK = -3 };
 	static int env = -2;                 /* -1 = not set: the default of the core; PACK = one block, no probe */
@@ -758,22 +785,23 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 	}
 	k = (struct verus_keypick *)calloc(1, sizeof(*k));
 	if (!k) return NULL;
+	k->pages = defer ? (int)verus_keypick::DPAGES : (int)verus_keypick::PAGES;
 	if (env == PACK) {
-		void *b = mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		void *b = mmap(NULL, (size_t)k->pages * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		k->n = 1; k->state = 1;
 		if (b != MAP_FAILED) { k->block[1] = (unsigned char *)b; k->at = 1; }
 		applog(k->at ? LOG_INFO : LOG_WARNING, "VERUS_KEYPICK: thread %d: %s", thr_id, k->at ? "one packed block, no picking" : "no memory, keys stay on the stack");
 		return k;
 	}
-	k->n = n; k->padlen = (size_t)n * verus_keypick::PAGES * 3 * 4096;
+	k->n = n; k->padlen = (size_t)n * k->pages * 3 * 4096;
 	/* first touch with 0-3 unrelated pages in between, so that the blocks do not all get the same run of physical pages */
 	unsigned seed = (unsigned)verus_ns(CLOCK_MONOTONIC) + 7919u * (unsigned)thr_id; size_t np = 0;
 	k->pad = (unsigned char *)mmap(NULL, k->padlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (k->pad == MAP_FAILED) k->pad = NULL;
 	for (int i = 1; i <= n && k->pad; i++) {
-		k->block[i] = (unsigned char *)mmap(NULL, verus_keypick::BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		k->block[i] = (unsigned char *)mmap(NULL, (size_t)k->pages * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (k->block[i] == MAP_FAILED) { k->block[i] = NULL; verus_keypick_free(k, 0); break; }
-		for (int pg = 0; pg < verus_keypick::PAGES; pg++) {
+		for (int pg = 0; pg < k->pages; pg++) {
 			for (int j = rand_r(&seed) >> 7 & 3; j > 0; j--) k->pad[4096 * np++] = 1;
 			k->block[i][4096 * (size_t)pg] = 1;
 		}
@@ -787,11 +815,13 @@ static struct verus_keypick *verus_keypick_get(int thr_id)
 static void verus_keypick_place(struct verus_keypick *k, struct verus_scan_ctx *c, int i, __m128i *stack_key, const __m128i *stack_pri)
 {
 	k->use = i; c->data_key = stack_key; c->pristine = stack_pri; c->blockhash_half = k->stack_buf; c->fixrand = k->stack_fr; c->fixrandex = k->stack_frx;
+	c->key2 = NULL; c->jdefer = NULL;   /* defer on the stack: the scan's own arrays */
 	if (!i) return;
 	unsigned char *b = k->block[i];
 	memcpy(b, stack_pri, verus_keypick::KEYB); memcpy(b + verus_keypick::PRI, stack_pri, verus_keypick::KEYB); memcpy(b + verus_keypick::BUF, k->stack_buf, 64);
 	c->data_key = (__m128i *)b; c->pristine = (const __m128i *)(b + verus_keypick::PRI); c->blockhash_half = b + verus_keypick::BUF;
 	c->fixrand = (uint16_t *)(b + verus_keypick::FR); c->fixrandex = (uint16_t *)(b + verus_keypick::FRX);
+	if (k->pages == verus_keypick::DPAGES) { c->key2 = (__m128i *)(b + verus_keypick::K2); c->jdefer = (uint16_t *)(b + verus_keypick::JD); }
 }
 /* before a scan: decided = use the chosen place; otherwise start the probe (it runs inside this one scan call) */
 static void verus_keypick_begin(struct verus_keypick *k, struct verus_scan_ctx *c, __m128i *stack_key, const __m128i *stack_pri)
@@ -1214,7 +1244,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 #ifdef VERUS_ALL_VARIANTS
 			if (x == 328832 || x == 459904) return (int)x;   /* dropped testing aids (32-bit journal, Astra round 4) */
 #endif
-			return (x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
+			return (x == 263552 || x == 394624 || x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
 		/* Cortex-A53: one lane through the lane code with fold (1152) instead of the plain loop. S8, one
@@ -1235,7 +1265,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d on cpu %d: single-nonce lane code, SEL %d%s", thr_id, sched_getcpu(), use1, use1 >= 1024 ? " (fold)" : ""); } }
 			struct verus_scan_ctx c = { work, thr_id, max_nonce, hashes_done, nonce_buf, nonceSpace, full_data, sol_data,
 				Htarg, vhash, data_key, fixrand, fixrandex, data_key_prand, data_key_prandex, blockhash_half, tv_start, pristine_key, v23 };
-			struct verus_keypick *kpk = verus_keypick_get(thr_id);   /* NULL = off: the keys stay on the stack */
+			struct verus_keypick *kpk = verus_keypick_get(thr_id, v23 && (use1 & VERUS_DEFER));   /* NULL = off: the keys stay on the stack */
 			if (kpk) verus_keypick_begin(kpk, &c, data_key, pristine_key);
 one_again:
 			if (v23) {
@@ -1245,6 +1275,8 @@ one_again:
 				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
 				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
 				case 394368: verus_scan_lanes<394368 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + key restore eight rounds per step (b16, SEL bit 17) */
+				case 263552: verus_scan_lanes<263552 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + restore inside the next nonce's clhash (defer, SEL bit 8) */
+				case 394624: verus_scan_lanes<394624 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, its loads and stores in front of each round (SEL bit 17) */
 #ifdef VERUS_ALL_VARIANTS
 				case 328832: verus_scan_lanes<328832 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + 32-bit journal (SEL bit 16) */
 				case 459904: verus_scan_lanes<459904 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, restore with the index shifted first (bit 17) */

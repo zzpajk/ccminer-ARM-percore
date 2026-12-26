@@ -65,6 +65,7 @@
  * pair, instead of MOVI all-ones + MOV v.d[0], x per lane and round. Threaded dispatch (4096) and the plain loop. */
 #define VERUS_V23RC 536870912
 #define VERUS_H14 4   /* SEL bit 2 with bit 0 on the 2.3 fold path: case 0x14's first AES round of pbuf / pbsf once per visit (bit 2 elsewhere: the old x2 full14 form) */
+#define VERUS_DEFER 256   /* SEL bit 8 with one lane: the other key's restore inside the clhash rounds (as in verus_clhash.h) */
 #endif
 
 #include <assert.h>
@@ -2155,6 +2156,37 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #undef VERUS_F64_CASE
 		}
 	} else
+	if (N == 1 && (SEL & VERUS_DEFER) && (SEL & 128) && (SEL & VERUS_V23)) {
+		/* defer (SEL bit 8 with one lane, VERUS_DEFER, Verus2hash_xN): every round puts two positions of the OTHER working
+		 * key (g_prand_in[0]) back to their pristine value (g_prand_in[1]). The positions are the previous nonce's journal
+		 * (g_prand_in[2]: 32 fixrand then 32 fixrandex entries, and 2 more readable ones); round i puts back entries 2i and
+		 * 2i + 1, one 32-bit load for both, issued a round ahead. Any order works: every store writes the pristine value
+		 * of its own position. An entry is two 64-bit loads from two base registers the compiler cannot relate (it would
+		 * pair them into an LDP, which holds issue ~2 cycles on the A53, against ~0.3 for an LDR X next to NEON work) and
+		 * one STP. This clhash never reads that key. SEL bit 3 (8): the loads and stores go in front of the round, where
+		 * the round waits for the selector's move to a general register, instead of after its 2.3 step. */
+		unsigned char *const ko = (unsigned char *)g_prand_in[0];
+		const unsigned char *const pr = (const unsigned char *)g_prand_in[1];
+		const unsigned char *pr8 = pr + 8;
+		__asm__("" : "+r"(pr8));
+		const uint16_t *const jp = (const uint16_t *)g_prand_in[2];
+		uint32_t w = *(const verus_u32_alias *)jp;
+		uint64_t a = (uint64_t)(w & 0xffff) << 4, b = (uint64_t)(w >> 16) << 4;
+#define VERUS_DEFER_PUT do { \
+			const uint64_t a0 = *(const verus_u64_alias *)(pr + a), a1 = *(const verus_u64_alias *)(pr8 + a); \
+			const uint64_t b0 = *(const verus_u64_alias *)(pr + b), b1 = *(const verus_u64_alias *)(pr8 + b); \
+			verus_u64_alias *const ka = (verus_u64_alias *)(ko + a), *const kb = (verus_u64_alias *)(ko + b); \
+			ka[0] = a0; ka[1] = a1; kb[0] = b0; kb[1] = b1; } while (0)
+		for (uint64_t i = 0; i < 32; i++)
+		{
+			w = *(const verus_u32_alias *)(jp + 2 * i + 2);   /* the next round's pair (after round 31: entries 64 / 65, unused) */
+			if (SEL & 131072) VERUS_DEFER_PUT;
+			verus_round_port2_2<SEL>(acc[0], i, rs[0], pc[0], keyMask, fr[0], fre[0], gp[0], gpx[0]);
+			if (!(SEL & 131072)) VERUS_DEFER_PUT;
+			a = (uint64_t)(w & 0xffff) << 4; b = (uint64_t)(w >> 16) << 4;
+		}
+#undef VERUS_DEFER_PUT
+	} else
 	if (SEL & VERUS_V23RC) {
 		/* SEL bit 29: the 2.3 round constant in a NEON register, shared by the lanes, one vector ADD per round */
 		__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });
@@ -2353,6 +2385,10 @@ template void verusclhash_port2_2_xN<2, (7296 | VERUS_EDIV0 | VERUS_EDIV1 | VERU
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23RC) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=33817728: the A53's 263296 with the bit 25 reciprocal */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=263552 / 394624: the A53's 263296 with the key restore inside the next nonce's clhash (defer, SEL bit 8 with
+ * one lane), its loads and stores after / in front of each round (SEL bit 17) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_DEFER) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_DEFER | 131072) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 163 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */

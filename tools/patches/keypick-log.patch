@@ -1,14 +1,17 @@
 diff --git a/verus/verusscan.cpp b/verus/verusscan.cpp
-index 86fb2ac..35d0da9 100644
+index a817a5f..54baae2 100644
 --- a/verus/verusscan.cpp
 +++ b/verus/verusscan.cpp
-@@ -689,12 +689,12 @@ struct verus_keypick {
+@@ -744,7 +744,7 @@ struct verus_keypick {
  	/* a block holds all of the lane's hot data back to back in five pages: key, pristine key, hashed buffer, journals.
  	 * With only the two keys moved, three pages each, clean placements ran ~8 cycles per hash behind clean stack
  	 * placements at the same L1 misses (s8-4e4f34 0072, s8-9b3502 0067), probably from the extra pages (TLB). */
 -	enum { KEYB = VERUS_KEY_SIZE128 * 16, PRI = KEYB, BUF = 2 * KEYB, FR = BUF + 64, FRX = FR + 256, PAGES = 5, BLOCK = PAGES * 4096, NONCES = 16384, ROUNDS = 6, MAXN = 32 };
 +	enum { KEYB = VERUS_KEY_SIZE128 * 16, PRI = KEYB, BUF = 2 * KEYB, FR = BUF + 64, FRX = FR + 256, PAGES = 5, BLOCK = PAGES * 4096, NONCES = 16384, ROUNDS = 12, MAXN = 32 };
- 	int n, state, tries;                 /* state: 0 = to probe, 1 = decided */
+ 	/* defer (VERUS_DEFER, one lane): seven pages, the same five plus the second working key and the two journals */
+ 	enum { K2 = FRX + 64, JD = K2 + KEYB, DPAGES = 7 };
+ 	int pages;                           /* PAGES, or DPAGES for defer */
+@@ -752,7 +752,7 @@ struct verus_keypick {
  	int at, round, use;                  /* place in use now: 0 = the stack, 1..n = block */
  	unsigned char *block[MAXN + 1], *pad; size_t padlen;
  	uint16_t *stack_fr, *stack_frx; uint8_t *stack_buf;
@@ -17,7 +20,7 @@ index 86fb2ac..35d0da9 100644
  	uint32_t max_nonce, Htarg, nonce0;
  	struct work *live, *probe;           /* the pool's work, and the scratch one the probe scans instead */
  };
-@@ -792,6 +792,7 @@ static bool verus_keypick_next(struct verus_keypick *k, struct verus_scan_ctx *c
+@@ -853,6 +853,7 @@ static bool verus_keypick_next(struct verus_keypick *k, struct verus_scan_ctx *c
  		if (++k->tries >= 20) { k->state = 1; k->at = 0; verus_keypick_free(k, 0); applog(LOG_WARNING, "VERUS_KEYPICK: thread %d: probe interrupted too often, keys stay on the stack", c->thr_id); }
  		*c->hashes_done = 1; return false;
  	}
@@ -25,7 +28,7 @@ index 86fb2ac..35d0da9 100644
  	if (t < k->best[k->use]) k->best[k->use] = t;
  	int i = k->use + 1; if (i > k->n) { i = 0; k->round++; }
  	gettimeofday(&c->tv_start, NULL);
-@@ -801,6 +802,8 @@ static bool verus_keypick_next(struct verus_keypick *k, struct verus_scan_ctx *c
+@@ -862,6 +863,8 @@ static bool verus_keypick_next(struct verus_keypick *k, struct verus_scan_ctx *c
  	const double q = 1.0 / verus_keypick::NONCES;
  	applog(LOG_INFO, "VERUS_KEYPICK: thread %d on cpu %d: keys %s (%d of %d blocks), %.2f ns/hash (stack %.2f, slowest %.2f), probe %.1f s, %d interrupted before", c->thr_id, sched_getcpu(),
  		b ? "in a block" : "left on the stack", b, k->n, k->best[b] * q, k->best[0] * q, k->best[w] * q, (verus_ns(CLOCK_MONOTONIC) - k->wall0) * 1e-9, k->tries);

@@ -10,17 +10,22 @@ computed jump of the miner's tail, and both lanes' keys are live in the L1. The 
 (the six straight-line case bodies 0x00, 0x04, 0x08, 0x0c, 0x10, 0x1c of verus_rr_clhash<236500680>, i.e. the form
 252622536, clang 21 with the Cortex-A55 schedule, rows choice 0), copied below as compiled. The chain cases 0x14 /
 0x18 are not here: their rounds run the 0x00 / 0x04 bodies instead (so 6 of 8 rounds are short, 1 is 0x0c with its
-divide and its coin-toss branch, 1 is AES). Variants, one pass = 32 rounds of each lane:
+divide and its coin-toss branch, 1 is AES). Variants, one pass = 32 rounds of each lane (rest1 / rest2: no rounds):
   one    lane A alone: the bodies, the tail and the 256-entry jump table exactly as compiled
   seq    lanes A and B in turn, each with its own jump (A's tail jumps to B's next body and back)
   pair   one jump per round pair to a body for the pair of cases (6 x 6 = 36), lane A's then lane B's code in it
   fused  the same 36 pair bodies with the two lanes interleaved one instruction (or AESE+AESMC pair) at a time
+Each pass is one hash: it starts with a nonce (the pass counter times a constant into each lane's accumulator) and
+ends with the key restore (the 64 entries it wrote back from the pristine key, which both lanes share, as in the
+miner); without both the cases fell into a short cycle after a few hundred passes, which the A53's branch predictor
+learned. rest1 / rest2 time that pass overhead alone, and the summary gives the rounds net of it.
 Lane B is the same code with other registers and its own key and journals; the round counter and round constant are
 shared in pair / fused. The pair index uses the 3 case bits of each lane only (a miner form would also need the
 rows choice, and the chains), so pair / fused are an upper bound for that design; seq shows what two live keys cost.
 Not part of the miner. tools/phone-perf.sh mode "jump" with sels COMMIT:a53fuse builds it (clang -O2) and runs it as
 root on each listed cpu. Each variant computes exactly what lane A (and, run on lane B's state, lane B) computes in
-the one-lane code: same keys and journals after any number of passes (checked under qemu when written)."""
+the one-lane code: the same journals after any number of passes, and every key back to the pristine key (checked
+under qemu when written)."""
 
 import re
 
@@ -484,6 +489,24 @@ PTAIL = ["fmov x2, d20", "fmov x15, d10", "add x6, x8, #0x2", "add x8, x8, #0x1"
 SHARED = ("add x6, x8, #0x2", "add x8, x8, #0x1", "mov v18.d[0], x6")
 
 
+# each pass starts like a new hash: its accumulator gets the pass counter times a constant (without that the cases
+# fall into a short cycle after a few hundred passes, which the A53's branch predictor learns)
+NONCE1 = ["movz x4, #0x7c15", "movk x4, #0x7f4a, lsl #16", "movk x4, #0x79b9, lsl #32", "movk x4, #0x9e37, lsl #48",
+          "mul x4, x4, x28", "fmov d23, x4", "eor v20.16b, v20.16b, v23.16b"]
+NONCE2 = NONCE1 + ["eor v10.16b, v10.16b, v23.16b"]
+
+
+def restore(p, lanes):
+    """after the pass, like the miner after each hash: the 64 key entries the pass wrote (p and q of each round, from the
+    journals) back from the pristine key, which lies 12 KB after key A (and 12 KB before key B)"""
+    out = []
+    for ln, (k, j0, j1, op) in enumerate([("x9", "x10", "x11", "add"), ("x24", "x25", "x26", "sub")][:lanes]):
+        out += [f"{op} x0, {k}, #3, lsl #12", "mov x1, #0", f"{p}_r{ln}:", f"ldrh w2, [{j0}, x1, lsl #1]",
+                f"ldrh w3, [{j1}, x1, lsl #1]", "ldr q19, [x0, x2, lsl #4]", "ldr q21, [x0, x3, lsl #4]",
+                f"str q19, [{k}, x2, lsl #4]", f"str q21, [{k}, x3, lsl #4]", "add x1, x1, #1", "cmp x1, #32", f"b.ne {p}_r{ln}"]
+    return out
+
+
 def setup(lanes, own_b):
     """registers from the context (x27): ctx = keya, ja, jxa, keyb, jb, jxb, rows, n"""
     out = ["ldr x9, [x27, #0]", "ldr x10, [x27, #8]", "ldr x11, [x27, #16]", "ldr x13, [x27, #48]",
@@ -500,16 +523,20 @@ def setup(lanes, own_b):
 def func(name, mode):
     p = name
     asm = [".arch_extension crypto"]
-    if mode == "one":
+    lanes = 1 if mode in ("one", "rest1") else 2
+    tabs = []
+    if mode in ("rest1", "rest2"):   # the pass without its rounds: the nonce and the restore only
+        asm += setup(lanes, False) + [f"{p}_pass:"] + (NONCE1 if lanes == 1 else NONCE2) + [f"b {p}_done"]
+    elif mode == "one":
         asm += setup(1, False) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
-                                  f"{p}_pass:", "mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + TAIL0 + ["br x7"]
+                                  f"{p}_pass:"] + NONCE1 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + TAIL0 + ["br x7"]
         for c in KINDS: asm += exact(c, f"{p}_c{c}", f"{p}_done")
         tabs = [(f"{p}_tab", [f"{p}_c{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
     elif mode == "seq":
         tb = [rename(x, XB, VB) for x in TAIL0]
         asm += setup(2, True) + [f"adrp x12, {p}_taba", f"add x12, x12, :lo12:{p}_taba",
                                  f"adrp x27, {p}_tabb", f"add x27, x27, :lo12:{p}_tabb",
-                                 f"{p}_pass:", "mov x8, #0", "mov x23, #0", "mov x6, #1", "mov v18.d[0], x6",
+                                 f"{p}_pass:"] + NONCE2 + ["mov x8, #0", "mov x23, #0", "mov x6, #1", "mov v18.d[0], x6",
                                  "mov x21, #1", "mov v8.d[0], x21"] + TAIL0 + tb + ["br x7"]
         for c in KINDS: asm += exact(c, f"{p}_a{c}", f"{p}_a{c}_nd", brto="x22") 
         for c in KINDS: asm += exact(c, f"{p}_b{c}", f"{p}_done", brto="x7", xm=XB, vm=VB)
@@ -524,14 +551,14 @@ def func(name, mode):
     else:
         inter = mode == "fused"
         asm += setup(2, False) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
-                                  f"{p}_pass:", "mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + \
+                                  f"{p}_pass:"] + NONCE2 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + \
             [x for x in PTAIL if x not in SHARED]
         for ca in KINDS:
             for cb in KINDS:
                 la, lb = Lane(ca, f"{p}_{ca}{cb}a", {}, {}), Lane(cb, f"{p}_{ca}{cb}b", XBF, VBF)
                 asm += [f"{p}_{ca}{cb}:"] + pair_core(la, lb, inter) + ["cmp x8, #0x1f", f"b.eq {p}_done"] + PTAIL + la.fix + lb.fix
         tabs = [(f"{p}_tab", [f"{p}_{CASEMAP[i >> 3]}{CASEMAP[i & 7]}" for i in range(64)])]
-    asm += [f"{p}_done:", "subs x28, x28, #1", f"b.ne {p}_pass"]
+    asm += [f"{p}_done:"] + restore(p, lanes) + ["subs x28, x28, #1", f"b.ne {p}_pass"]
     for t, ents in tabs:
         asm += ['.pushsection .data.rel.ro, \\"aw\\"', ".balign 8", f"{t}:"] + [f".quad {e}" for e in ents] + [".popsection"]
     n = sum(1 for x in asm if not x.endswith(":") and not x.startswith("."))
@@ -546,8 +573,8 @@ def func(name, mode):
 }}"""
 
 
-VARS = ["one", "seq", "pair", "fused"]
-UNITS = {"one": 32, "seq": 64, "pair": 64, "fused": 64}
+VARS = ["rest1", "rest2", "one", "seq", "pair", "fused"]
+UNITS = {"rest1": 32, "rest2": 64, "one": 32, "seq": 64, "pair": 64, "fused": 64}
 
 
 out = []
@@ -595,16 +622,22 @@ static int counter(uint32_t type, uint64_t config)
 	return (int)syscall(__NR_perf_event_open, &e, 0, -1, -1, 0);
 }
 static uint64_t rd(int f) { uint64_t v = 0; if (f < 0 || read(f, &v, 8) != 8) return 0; return v; }
-enum { NPG = 64 };
+enum { NPG = 128 };
 static uint8_t *reg; static int col[NPG]; static char used[NPG];
 static uint8_t *pick(int known, int c)
 {
 	for (int i = 0; i < NPG; i++) if (!used[i] && (!known || col[i] == c)) { used[i] = 1; return reg + 4096 * i; }
 	return NULL;
 }
-static uint8_t *key3(int known)   /* 8 KB + 256 bytes: three pages in a row, the first two of different colours */
+static uint8_t *key9(int known)   /* key A, the pristine key, key B (8 KB + 256 bytes each): nine pages in a row, the
+                                      first two of each three of different colours, so each key covers every L1 set */
 {
-	for (int i = 0; i + 2 < NPG; i++) if (!used[i] && !used[i + 1] && !used[i + 2] && (!known || col[i] != col[i + 1])) { used[i] = used[i + 1] = used[i + 2] = 1; return reg + 4096 * i; }
+	for (int i = 0; i + 8 < NPG; i++) {
+		int ok = 1;
+		for (int k = 0; k < 9; k++) if (used[i + k]) ok = 0;
+		if (ok && known) for (int k = 0; k < 9; k += 3) if (col[i + k] == col[i + k + 1]) ok = 0;
+		if (ok) { for (int k = 0; k < 9; k++) used[i + k] = 1; return reg + 4096 * i; }
+	}
 	return NULL;
 }
 static double val[NC][NV][ROUNDS];
@@ -621,16 +654,19 @@ int main(int argc, char **argv)
 	}
 	if (pm >= 0) close(pm);
 	struct ctx c;
-	uint8_t *ka = key3(known), *kb = key3(known), *j = pick(known, 1);
-	if (!ka || !kb || !j) { puts("a53fuse: not enough pages of both colours"); return 1; }
+	uint8_t *ka = key9(known), *j = pick(known, 1);
+	if (!ka || !j) { puts("a53fuse: not enough pages of both colours"); return 1; }
+	uint8_t *pk = ka + 3 * 4096, *kb = ka + 6 * 4096;
 	c.keya = ka; c.keyb = kb; c.ja = j; c.jxa = j + 64; c.jb = j + 128; c.jxb = j + 192; c.rows = j + 1024;
 	uint64_t s = 0x9e3779b97f4a7c15ull;
-	for (int i = 0; i < 3 * 4096; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; ka[i] = (uint8_t)(s >> 24); kb[i] = (uint8_t)(s >> 32); }
+	for (int i = 0; i < 3 * 4096; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; pk[i] = (uint8_t)(s >> 24); }
+	memcpy(ka, pk, 3 * 4096); memcpy(kb, pk, 3 * 4096);   /* both lanes hash with the same key, as in the miner */
 	uint64_t *rw = (uint64_t *)c.rows;
 	for (int i = 0; i < 24; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; rw[i] = s; }
 	rw[8] = 1; rw[9] = ~0ull;   /* the round constant: low word set each round, high word all ones */
-	if (known) printf("a53fuse: pages by colour (physical bit 12): key A %d%d, key B %d%d, journals %d\n",
-		col[(ka - reg) / 4096], col[(ka - reg) / 4096 + 1], col[(kb - reg) / 4096], col[(kb - reg) / 4096 + 1], col[(j - reg) / 4096]);
+	if (known) printf("a53fuse: pages by colour (physical bit 12): key A %d%d, pristine key %d%d, key B %d%d, journals %d\n",
+		col[(ka - reg) / 4096], col[(ka - reg) / 4096 + 1], col[(pk - reg) / 4096], col[(pk - reg) / 4096 + 1],
+		col[(kb - reg) / 4096], col[(kb - reg) / 4096 + 1], col[(j - reg) / 4096]);
 	else puts("a53fuse: physical frames unknown (no root?): pages in address order");
 	printf("a53fuse: code per variant (instructions):");
 	for (int v = 0; v < NV; v++) printf(" %s %d", V[v].name, V[v].instr);
@@ -663,8 +699,11 @@ int main(int argc, char **argv)
 			printf("  %-6s %8.2f cycles per lane-round (%.2f - %.2f), %6.2f instr, IPC %.2f, L1 refills %.3f, branch misses %.3f\n",
 				V[v].name, m[0][v], lo[v], hi[v], m[1][v], m[0][v] > 0 ? m[1][v] / m[0][v] : 0, m[2][v], m[3][v]);
 		}
-		printf("a53fuse cpu%d: one lane %.2f, two lanes in turn %.2f, pair jump %.2f, fused pair %.2f cycles per lane-round: %+.1f%% / %+.1f%% / %+.1f%% vs one lane\n",
-			cpu, m[0][0], m[0][1], m[0][2], m[0][3], 100.0 * (m[0][1] / m[0][0] - 1), 100.0 * (m[0][2] / m[0][0] - 1), 100.0 * (m[0][3] / m[0][0] - 1));
+		/* net of the pass overhead (nonce and key restore): V[0] = rest1 for one lane, V[1] = rest2 for two */
+		const double one = m[0][2] - m[0][0], sq = m[0][3] - m[0][1], pr = m[0][4] - m[0][1], fu = m[0][5] - m[0][1];
+		printf("a53fuse cpu%d: rounds only (net of the restore): one lane %.2f, two lanes in turn %.2f, pair jump %.2f, fused pair %.2f cycles per lane-round: %+.1f%% / %+.1f%% / %+.1f%% vs one lane\n",
+			cpu, one, sq, pr, fu, 100.0 * (sq / one - 1), 100.0 * (pr / one - 1), 100.0 * (fu / one - 1));
+		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f cycles per lane-round (%+.1f%%)\n", cpu, m[0][2], m[0][5], 100.0 * (m[0][5] / m[0][2] - 1));
 	}
 	return 0;
 }

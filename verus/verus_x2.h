@@ -69,7 +69,7 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	constexpr int A53V23 __attribute__((unused)) = 1152 | VERUS_V23;
 	constexpr bool A53PIN __attribute__((unused)) = N == 1 && (CS == A53V23 || CS == (A53V23 | 65536) || CS == (A53V23 | 524288)
 			|| CS == (A53V23 | 16777216) || CS == (A53V23 | 33554432) || CS == (A53V23 | 536870912)
-			|| CS == (A53V23 | VERUS_DEFER) || CS == (A53V23 | VERUS_DEFER | 131072));
+			|| CS == (A53V23 | VERUS_DEFER) || CS == (A53V23 | VERUS_DEFER | 131072) || CS == (A53V23 | VERUS_RREG));
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	__m128i *dv[3] = { L[0].gp, (__m128i *)L[0].pristine, L[0].gpx };   /* defer: other key, pristine copy, previous journal */
 	__m128i **const gpa = DEFER ? dv : gp;

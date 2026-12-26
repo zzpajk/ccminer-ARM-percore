@@ -48,6 +48,11 @@ uint64_t verusclhash_port2_3_nojournal_pre(void * random, const unsigned char bu
  * 2.3 only. VERUS_SEL1=263552 = the A53's 263296 + defer; 394624 adds bit 17, which puts the loads and stores in front
  * of each round instead of after its 2.3 step. With two or more lanes bit 8 is the paired Haraka512. */
 #define VERUS_DEFER 256
+/* SEL bit 3 (8) with ONE lane, testing aid "rows in registers" (S8 audit, 2026-12-26): the round jumps on selector & 3
+ * too, so the bodies of the short cases, 0x0c and 0x10 and their 2.3 steps read the four row words from registers
+ * instead of 128-bit loads (a 128-bit load holds the Cortex-A53's issue ~2 cycles). 2.3 only, with fold (1024) and
+ * bit 128. VERUS_SEL1=263304 = the A53's 263296 + rows in registers. With two lanes bit 3 is the fused pair dispatch. */
+#define VERUS_RREG 8
 /* variant "pristine": undo one hash's key mutations by copying the touched positions back from an
  * unmodified copy of the key. Order does not matter (every touched position gets its original value). */
 static inline void verus_fixkey_pristine(const uint16_t * __restrict fixrand, const uint16_t * __restrict fixrandex,

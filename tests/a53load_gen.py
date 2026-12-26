@@ -6,6 +6,8 @@
 The interleaved variants (a restore spread through a Haraka-like AES block) are easier to generate than to write as
 assembler macros, so the C file is generated. Read the header of tests/a53load.c for what each variant measures."""
 
+import re
+
 XR = [8, 9, 10, 11, 12, 13, 14, 15]
 PAIRS = [(8, 9), (10, 11), (12, 13), (14, 15), (16, 17), (19, 20), (21, 22), (23, 24)]
 DATA = [(16, 17), (19, 20), (21, 22), (23, 24)]
@@ -162,6 +164,142 @@ def journal(b, regs):        # the four positions of batch b
     return [f"ldp w{regs[0]}, w{regs[1]}, [x6, #{16 * b}]", f"ldp w{regs[2]}, w{regs[3]}, [x6, #{16 * b + 8}]"]
 
 
+
+# ---- (d) the miner's own restore code against hand-scheduled forms, all reading the miner's 16-bit journal ----
+# CB4 / CB16: clang 21.1.8's output for verus_fixkey_pristine_b4 / _b16 (verus/verus_clhash.h at cbf35d1) with the
+# phone's flags (-O3 -ffast-math -funroll-loops -finline-functions -march=armv8-a+crypto -mtune=cortex-a53, Android
+# target), the same code as the phone's own build (b4 is 996 bytes there too; b16 runs 27 more instructions per hash,
+# as job 0231 counted). fixrand at x0, fixrandex at x1, key x2, pristine x3.
+CB4 = [
+    'ldp x8, x10, [x0]', 'ldp x9, x12, [x1]', 'ubfiz x11, x8, #4, #16', 'lsr x14, x8, #12',
+    'and x14, x14, #0xffff0', 'ubfiz x13, x9, #4, #16', 'ldr q0, [x3, x11]', 'lsr x15, x9, #12',
+    'ldr q1, [x3, x13]', 'and x15, x15, #0xffff0', 'str q0, [x2, x11]', 'lsr x11, x8, #28',
+    'lsr x8, x8, #44', 'and x11, x11, #0xffff0', 'str q1, [x2, x13]', 'lsr x13, x9, #28',
+    'and x13, x13, #0xffff0', 'and x8, x8, #0xffff0', 'lsr x9, x9, #44', 'ldr q0, [x3, x14]',
+    'and x9, x9, #0xffff0', 'ldr q1, [x3, x15]', 'ldr q2, [x3, x11]', 'ldr q3, [x3, x13]',
+    'ldr q4, [x3, x8]', 'ldr q5, [x3, x9]', 'str q0, [x2, x14]', 'lsr x14, x10, #28',
+    'str q1, [x2, x15]', 'lsr x15, x12, #28', 'str q2, [x2, x11]', 'lsr x11, x10, #12',
+    'str q3, [x2, x13]', 'lsr x13, x12, #12', 'str q4, [x2, x8]', 'ubfiz x8, x10, #4, #16',
+    'lsr x10, x10, #44', 'and x11, x11, #0xffff0', 'and x13, x13, #0xffff0', 'and x14, x14, #0xffff0',
+    'and x15, x15, #0xffff0', 'and x10, x10, #0xffff0', 'str q5, [x2, x9]', 'ubfiz x9, x12, #4, #16',
+    'ldr q0, [x3, x8]', 'lsr x12, x12, #44', 'ldr q1, [x3, x9]', 'and x12, x12, #0xffff0',
+    'ldr q2, [x3, x11]', 'ldr q3, [x3, x13]', 'ldr q4, [x3, x14]', 'ldr q5, [x3, x15]',
+    'ldr q6, [x3, x10]', 'str q0, [x2, x8]', 'str q1, [x2, x9]', 'str q2, [x2, x11]',
+    'str q3, [x2, x13]', 'ldp x8, x11, [x0, #0x10]', 'str q4, [x2, x14]', 'str q5, [x2, x15]',
+    'str q6, [x2, x10]', 'ubfiz x13, x8, #4, #16', 'ldp x9, x10, [x1, #0x10]', 'ldr q7, [x3, x12]',
+    'ldr q0, [x3, x13]', 'ubfiz x14, x9, #4, #16', 'lsr x15, x9, #12', 'and x15, x15, #0xffff0',
+    'ldr q1, [x3, x14]', 'str q7, [x2, x12]', 'lsr x12, x8, #12', 'str q0, [x2, x13]',
+    'lsr x13, x8, #28', 'lsr x8, x8, #44', 'and x12, x12, #0xffff0', 'str q1, [x2, x14]',
+    'lsr x14, x9, #28', 'and x13, x13, #0xffff0', 'and x14, x14, #0xffff0', 'and x8, x8, #0xffff0',
+    'lsr x9, x9, #44', 'and x9, x9, #0xffff0', 'ldr q0, [x3, x12]', 'ldr q2, [x3, x15]',
+    'ldr q3, [x3, x13]', 'ldr q1, [x3, x14]', 'ldr q4, [x3, x8]', 'ldr q5, [x3, x9]',
+    'str q0, [x2, x12]', 'lsr x12, x11, #12', 'str q2, [x2, x15]', 'lsr x15, x10, #28',
+    'str q3, [x2, x13]', 'lsr x13, x10, #12', 'str q1, [x2, x14]', 'lsr x14, x11, #28',
+    'str q4, [x2, x8]', 'ubfiz x8, x11, #4, #16', 'lsr x11, x11, #44', 'and x12, x12, #0xffff0',
+    'and x13, x13, #0xffff0', 'and x14, x14, #0xffff0', 'and x15, x15, #0xffff0', 'and x11, x11, #0xffff0',
+    'str q5, [x2, x9]', 'ubfiz x9, x10, #4, #16', 'ldr q0, [x3, x8]', 'lsr x10, x10, #44',
+    'ldr q1, [x3, x9]', 'and x10, x10, #0xffff0', 'ldr q2, [x3, x12]', 'ldr q3, [x3, x13]',
+    'ldr q4, [x3, x14]', 'ldr q5, [x3, x15]', 'ldr q6, [x3, x11]', 'str q0, [x2, x8]',
+    'str q1, [x2, x9]', 'str q2, [x2, x12]', 'str q3, [x2, x13]', 'ldp x8, x12, [x0, #0x20]',
+    'str q4, [x2, x14]', 'str q5, [x2, x15]', 'str q6, [x2, x11]', 'ubfiz x13, x8, #4, #16',
+    'ldp x9, x11, [x1, #0x20]', 'ldr q7, [x3, x10]', 'ldr q0, [x3, x13]', 'ubfiz x14, x9, #4, #16',
+    'lsr x15, x9, #12', 'and x15, x15, #0xffff0', 'ldr q1, [x3, x14]', 'str q7, [x2, x10]',
+    'lsr x10, x8, #12', 'str q0, [x2, x13]', 'lsr x13, x8, #28', 'lsr x8, x8, #44',
+    'and x10, x10, #0xffff0', 'str q1, [x2, x14]', 'lsr x14, x9, #28', 'and x13, x13, #0xffff0',
+    'and x14, x14, #0xffff0', 'and x8, x8, #0xffff0', 'lsr x9, x9, #44', 'and x9, x9, #0xffff0',
+    'ldr q0, [x3, x10]', 'ldr q2, [x3, x15]', 'ldr q3, [x3, x13]', 'ldr q1, [x3, x14]',
+    'ldr q4, [x3, x8]', 'ldr q5, [x3, x9]', 'str q0, [x2, x10]', 'lsr x10, x12, #12',
+    'str q2, [x2, x15]', 'lsr x15, x11, #28', 'str q3, [x2, x13]', 'lsr x13, x11, #12',
+    'str q1, [x2, x14]', 'lsr x14, x12, #28', 'str q4, [x2, x8]', 'ubfiz x8, x12, #4, #16',
+    'lsr x12, x12, #44', 'and x10, x10, #0xffff0', 'and x13, x13, #0xffff0', 'and x14, x14, #0xffff0',
+    'and x15, x15, #0xffff0', 'and x12, x12, #0xffff0', 'str q5, [x2, x9]', 'ubfiz x9, x11, #4, #16',
+    'ldr q0, [x3, x8]', 'lsr x11, x11, #44', 'ldr q1, [x3, x9]', 'and x11, x11, #0xffff0',
+    'ldr q2, [x3, x10]', 'ldr q3, [x3, x13]', 'ldr q4, [x3, x14]', 'ldr q5, [x3, x15]',
+    'ldr q6, [x3, x12]', 'ldr q7, [x3, x11]', 'str q0, [x2, x8]', 'str q1, [x2, x9]',
+    'str q2, [x2, x10]', 'str q3, [x2, x13]', 'str q4, [x2, x14]', 'str q5, [x2, x15]',
+    'ldp x8, x10, [x0, #0x30]', 'str q6, [x2, x12]', 'ldp x9, x12, [x1, #0x30]', 'lsr x14, x8, #12',
+    'lsr x16, x8, #28', 'str q7, [x2, x11]', 'ubfiz x11, x8, #4, #16', 'lsr x8, x8, #44',
+    'and x14, x14, #0xffff0', 'ubfiz x13, x9, #4, #16', 'lsr x15, x9, #12', 'lsr x17, x9, #28',
+    'lsr x9, x9, #44', 'and x15, x15, #0xffff0', 'and x16, x16, #0xffff0', 'and x17, x17, #0xffff0',
+    'and x8, x8, #0xffff0', 'and x9, x9, #0xffff0', 'ldr q0, [x3, x11]', 'ldr q1, [x3, x13]',
+    'ldr q2, [x3, x14]', 'ldr q3, [x3, x15]', 'ldr q4, [x3, x16]', 'ldr q5, [x3, x17]',
+    'ldr q6, [x3, x8]', 'ldr q7, [x3, x9]', 'str q0, [x2, x11]', 'lsr x11, x10, #12',
+    'str q1, [x2, x13]', 'lsr x13, x12, #12', 'str q2, [x2, x14]', 'lsr x14, x10, #28',
+    'str q3, [x2, x15]', 'lsr x15, x12, #28', 'str q4, [x2, x16]', 'and x11, x11, #0xffff0',
+    'str q5, [x2, x17]', 'and x13, x13, #0xffff0', 'str q6, [x2, x8]', 'ubfiz x8, x10, #4, #16',
+    'str q7, [x2, x9]', 'ubfiz x9, x12, #4, #16', 'lsr x10, x10, #44', 'lsr x12, x12, #44',
+    'and x14, x14, #0xffff0', 'and x15, x15, #0xffff0', 'and x10, x10, #0xffff0', 'and x12, x12, #0xffff0',
+    'ldr q0, [x3, x8]', 'ldr q1, [x3, x9]', 'ldr q2, [x3, x11]', 'ldr q3, [x3, x13]',
+    'ldr q4, [x3, x14]', 'ldr q5, [x3, x15]', 'ldr q6, [x3, x10]', 'ldr q7, [x3, x12]',
+    'str q0, [x2, x8]', 'str q1, [x2, x9]', 'str q2, [x2, x11]', 'str q3, [x2, x13]',
+    'str q4, [x2, x14]', 'str q5, [x2, x15]', 'str q6, [x2, x10]', 'str q7, [x2, x12]',
+]
+CB16 = [
+    'str x21, [sp, #-0x20]!', 'add x8, x1, #0x8', 'add x9, x0, #0x8', 'mov x10, #-0x2',
+    'stp x20, x19, [sp, #0x10]', 'ldp x19, x5, [x9, #-0x8]', 'add x9, x9, #0x10', 'add x10, x10, #0x2',
+    'ldp x20, x6, [x8, #-0x8]', 'add x8, x8, #0x10', 'cmp x10, #0x6', 'ubfiz x11, x19, #4, #16',
+    'lsr x13, x19, #12', 'lsr x15, x19, #28', 'ubfiz x16, x5, #4, #16', 'ubfiz x12, x20, #4, #16',
+    'lsr x14, x20, #12', 'ubfiz x17, x6, #4, #16', 'lsr x0, x5, #12', 'lsr x1, x6, #12',
+    'lsr x4, x5, #28', 'lsr x7, x6, #28', 'lsr x5, x5, #44', 'lsr x6, x6, #44',
+    'lsr x21, x20, #28', 'lsr x19, x19, #44', 'lsr x20, x20, #44', 'and x13, x13, #0xffff0',
+    'and x14, x14, #0xffff0', 'and x15, x15, #0xffff0', 'and x0, x0, #0xffff0', 'and x1, x1, #0xffff0',
+    'and x4, x4, #0xffff0', 'and x7, x7, #0xffff0', 'and x5, x5, #0xffff0', 'and x6, x6, #0xffff0',
+    'and x21, x21, #0xffff0', 'and x19, x19, #0xffff0', 'and x20, x20, #0xffff0', 'ldr q0, [x3, x16]',
+    'ldr q1, [x3, x17]', 'ldr q2, [x3, x11]', 'ldr q3, [x3, x12]', 'ldr q4, [x3, x0]',
+    'ldr q5, [x3, x1]', 'ldr q6, [x3, x4]', 'ldr q7, [x3, x7]', 'ldr q16, [x3, x5]',
+    'ldr q17, [x3, x6]', 'ldr q18, [x3, x13]', 'ldr q19, [x3, x14]', 'ldr q20, [x3, x15]',
+    'ldr q21, [x3, x21]', 'ldr q22, [x3, x19]', 'ldr q23, [x3, x20]', 'str q2, [x2, x11]',
+    'str q3, [x2, x12]', 'str q18, [x2, x13]', 'str q19, [x2, x14]', 'str q20, [x2, x15]',
+    'str q21, [x2, x21]', 'str q22, [x2, x19]', 'str q23, [x2, x20]', 'str q0, [x2, x16]',
+    'str q1, [x2, x17]', 'str q4, [x2, x0]', 'str q5, [x2, x1]', 'str q6, [x2, x4]',
+    'str q7, [x2, x7]', 'str q16, [x2, x5]', 'str q17, [x2, x6]', 'b.lo 0x404 <verus_fixkey_pristine_b16+0x14>',
+    'ldp x20, x19, [sp, #0x10]', 'ldr x21, [sp], #0x20',
+]
+
+
+def miner_code(lines, remap):
+    """the compiled code with its registers moved off the harness's x4-x7 and its loop branch on a local label"""
+    out = ["mov x0, x6", "add x1, x6, #64"]
+    for i, x in enumerate(lines):
+        for a, b in remap.items():
+            x = re.sub(r"\b" + a + r"\b", b, x)
+        if x.startswith("b.lo "):
+            x = "b.lo 2b"
+        if remap and i == 5:
+            out.append("2:")
+        out.append(x)
+    return out
+
+
+MIDX = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24]
+
+
+def restore_m(n):
+    """hand-scheduled restore from the 16-bit journal (fixrand at x6, fixrandex at x6 + 64), n positions per batch:
+    the next batch's journal words load in front of this batch's key loads, and each store is followed by the
+    extraction of the next batch's position that reuses its index register, so the index work pairs with the stores"""
+    nb, nw = 64 // n, n // 4
+    words = [0, 1, 25, 26][:nw]
+
+    def wload(b):
+        if n == 16:
+            return [f"ldp x0, x1, [x6, #{16 * b}]", f"ldp x25, x26, [x6, #{64 + 16 * b}]"]
+        return [f"ldr x0, [x6, #{8 * b}]", f"ldr x1, [x6, #{64 + 8 * b}]"]
+
+    def ext(j):
+        w, k = words[j // 4], j % 4
+        r = MIDX[j]
+        return [f"and x{r}, x{w}, #0xffff", f"ubfx x{r}, x{w}, #16, #16", f"ubfx x{r}, x{w}, #32, #16", f"lsr x{r}, x{w}, #48"][k]
+    out = wload(0) + [ext(j) for j in range(n)]
+    for b in range(nb):
+        out += wload(b + 1) if b + 1 < nb else []
+        out += [f"ldr q{16 + j}, [x3, x{MIDX[j]}, lsl #4]" for j in range(n)]
+        for j in range(n):
+            out.append(f"str q{16 + j}, [x2, x{MIDX[j]}, lsl #4]")
+            if b + 1 < nb:
+                out.append(ext(j))
+    return out
+
 def restore_x(rk, rp):          # integer registers: address add, LDP X, address add, STP X; four positions per batch,
     sets = [[8, 9, 10, 11], [25, 26, 27, 28]]   # the next batch's positions loaded one batch ahead
     out = journal(0, sets[0])
@@ -253,6 +391,10 @@ add("r_q16", 4, 1, 200000, restore_q16("x2", "x3"), restore=1)
 add("r_qo", 4, 1, 200000, restore_qo("x2", "x3"), restore=1)
 add("r_x", 4, 1, 200000, restore_x("x2", "x3"), restore=1)
 add("r_x4", 4, 1, 200000, restore_x4("x2", "x28", "x3", "x27"), restore=1, joff=32)
+add("r_cb4", 4, 1, 200000, miner_code(CB4, {}), restore=1, joff=48)
+add("r_cb16", 4, 1, 200000, miner_code(CB16, {"x4": "x22", "x5": "x23", "x6": "x24", "x7": "x29"}), restore=1, joff=48)
+add("r_m16", 4, 1, 200000, restore_m(16), restore=1, joff=48)
+add("r_m8", 4, 1, 200000, restore_m(8), restore=1, joff=48)
 HI = ["add x1, x0, #1024", "movi v8.2d, #0"]
 h0, _ = haraka_slots(None)
 h4, s4 = haraka_slots(4)
@@ -299,6 +441,9 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  *   r_*   restore of 64 key positions from the pristine copy: q = the miner's _b4 (LDR Q / STR Q, eight per batch),
  *         q16 = sixteen per batch, qo = batches of eight with the next batch's loads before this batch's stores,
  *         x = integer (ADD + LDP X + ADD + STP X, four per batch), x4 = integer from byte offsets (2 LDR X + 2 STR X)
+ *         cb4 / cb16 = the miner's own compiled _b4 / _b16 (clang 21.1.8, the phone's flags) from the miner's 16-bit
+ *         journal; m16 / m8 = hand-scheduled from that journal, 16 / 8 per batch, the next batch's journal words
+ *         loaded early and its index arithmetic paired with this batch's stores
  *   h*    a Haraka512-like block (5 rounds, 40 AESE+AESMC pairs, 32 mix zips, 20 key LDP Q): h alone; h_q / h_x /
  *         h_x4 with the q / x / x4 restore spread through it; h_x345 / h_x45 / h_x4345 / h_x445 the same only after
  *         the last round key is loaded, with rounds 3-5 / 4-5's keys loaded early (the miner's Haraka reads its keys
@@ -330,7 +475,7 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
 #if !defined(__aarch64__)
 int main(void) { puts("a53load: AArch64 only"); return 1; }
 #else
-struct ctx { uint8_t *buf, *key; const uint8_t *pri; const uint32_t *jr, *jo; uint8_t *keyb; };
+struct ctx { uint8_t *buf, *key; const uint8_t *pri; const uint32_t *jr, *jo; uint8_t *keyb; const uint16_t *j16; };
 '''
 
 ASM_PRE = [
@@ -420,7 +565,7 @@ static const char *L1W(const char *n) { return ml[vi(n)] > 1 ? " (L1 refills: th
 
 int main(int argc, char **argv)
 {
-	struct ctx c; uint8_t *buf, *key, *keyb, *pri; uint32_t *jr, *jo;
+	struct ctx c; uint8_t *buf, *key, *keyb, *pri; uint32_t *jr, *jo; uint16_t *j16;
 	/* pages by physical frame: the A53 L1 set depends on physical bit 12, four 4 KB pages of each colour fit */
 	reg = mmap(NULL, NPG * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (reg == MAP_FAILED) return 1;
@@ -433,16 +578,19 @@ int main(int argc, char **argv)
 	}
 	if (pm >= 0) close(pm);
 	key = pick2(known); pri = pick2(known); keyb = pick2(known);
-	jr = (uint32_t *)pick1(known, 0); jo = (uint32_t *)pick1(known, 0); buf = pick1(known, 1);
-	if (!key || !pri || !keyb || !jr || !jo || !buf) { puts("a53load: no pages of both colours"); return 1; }
-	if (known) printf("a53load: pages by colour (physical bit 12): key %d%d, pristine %d%d, keyb %d%d, journals %d %d, buf %d\n",
-		COL(key), COL(key + 4096), COL(pri), COL(pri + 4096), COL(keyb), COL(keyb + 4096), COL(jr), COL(jo), COL(buf));
+	jr = (uint32_t *)pick1(known, 0); jo = (uint32_t *)pick1(known, 0); buf = pick1(known, 1); j16 = (uint16_t *)pick1(known, 1);
+	if (!key || !pri || !keyb || !jr || !jo || !buf || !j16) { puts("a53load: no pages of both colours"); return 1; }
+	if (known) printf("a53load: pages by colour (physical bit 12): key %d%d, pristine %d%d, keyb %d%d, journals %d %d %d, buf %d\n",
+		COL(key), COL(key + 4096), COL(pri), COL(pri + 4096), COL(keyb), COL(keyb + 4096), COL(jr), COL(jo), COL(j16), COL(buf));
 	else puts("a53load: physical frames unknown (no root?): pages in address order, L1 lines may conflict");
 	uint64_t s = 0x9e3779b97f4a7c15ull;
 	for (int i = 0; i < NJ * 64; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; jr[i] = (uint32_t)(s >> 40) & 511; jo[i] = jr[i] * 16; }
+	/* the miner's 16-bit journal of the same positions, 256 bytes per restore: fixrand[32] (the rounds' prand
+	 * positions), then fixrandex[32] at byte 64 */
+	for (int k = 0; k < NJ; k++) for (int r = 0; r < 32; r++) { j16[128 * k + r] = (uint16_t)jr[64 * k + 2 * r]; j16[128 * k + 32 + r] = (uint16_t)jr[64 * k + 2 * r + 1]; }
 	for (int i = 0; i < 4096; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; buf[i] = (uint8_t)(s >> 32); }
 	for (int i = 0; i < 8192; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; pri[i] = (uint8_t)(s >> 24); key[i] = pri[i]; keyb[i] = 0; }
-	c.buf = buf; c.key = key; c.pri = pri; c.jr = jr; c.jo = jo; c.keyb = keyb;
+	c.buf = buf; c.key = key; c.pri = pri; c.jr = jr; c.jo = jo; c.keyb = keyb; c.j16 = j16;
 	/* check: one pass over the 16 journals must leave the restored key equal to the pristine copy at every journal position */
 	for (int v = 0; v < NV; v++) {
 		if (!V[v].restore) continue;
@@ -507,6 +655,13 @@ int main(int argc, char **argv)
 			cpu, rq, C("r_q16"), C("r_qo"), rx, C("r_x4"));
 		printf("a53load cpu%d RESTORE BATCHES: the faster of 16 per batch / overlapped saves %.1f cycles per hash against _b4 (%.2f%% of the phone): %s\n",
 			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 11.5 cycles)" : "under 11.5 cycles");
+		/* (d) the miner's own code: the hand-scheduled forms against the compiled _b4 */
+		const double cb4 = C("r_cb4"), mb = C("r_m16") < C("r_m8") ? C("r_m16") : C("r_m8");
+		printf("a53load cpu%d RESTORE, the miner's code: compiled _b4 %.1f, compiled _b16 %.1f (%+.1f; the miner measured +10.8 per hash, job 0231), hand-scheduled 16 per batch %.1f, 8 per batch %.1f cycles\n",
+			cpu, cb4, C("r_cb16"), C("r_cb16") - cb4, C("r_m16"), C("r_m8"));
+		printf("a53load cpu%d RESTORE, hand-scheduled (best: %s) saves %.1f cycles per hash against the compiled _b4 (%.2f%% of the phone): %s%s\n",
+			cpu, C("r_m16") < C("r_m8") ? "16 per batch" : "8 per batch", cb4 - mb, PH(cb4 - mb), cb4 - mb >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)",
+			L1W(C("r_m16") < C("r_m8") ? "r_m16" : "r_m8"));
 		const char *const HV[] = { "h_q", "h_x", "h_x345", "h_x45", "h_x4", "h_x4345", "h_x445", "p_q", "p_x", "p_x4" };
 		for (int k = 0; k < 10; k++) {
 			const double base = HV[k][0] == 'h' ? h : p, add = C(HV[k]) - base;

@@ -78,6 +78,15 @@ def stream_unit(kind):
             a(p, f"str q{8 + k}, [x0, #{256 + o}]")
         elif kind == 'spx':
             a(p, f"stp x{PAIRS[k][0]}, x{PAIRS[k][1]}, [x0, #{256 + o}]")
+        elif kind == 'sd':      # 64-bit vector store
+            a(p, f"str d{8 + k}, [x0, #{256 + o}]")
+        elif kind == 'sdp' and k % 2 == 0:   # two 64-bit vector stores in one
+            a(p, f"stp d{8 + k}, d{9 + k}, [x0, #{256 + o}]")
+        elif kind == 'sst':     # a 128-bit value stored in two halves: STR D, then ST1 of the high lane (x8..x15 = addresses)
+            a(p, f"str d{8 + k}, [x0, #{256 + o}]")
+            a(p + 1, f"st1 {{v{8 + k}.d}}[1], [x{XR[k]}]")
+        elif kind == 'sx':      # 64-bit integer store
+            a(p, f"str x{XR[k]}, [x0, #{256 + o}]")
     for k in range(8):          # the inserts go after the next group's first load, as in ncnn's listing
         p = 3 * k
         if kind == 'split':
@@ -300,6 +309,51 @@ def restore_m(n):
                 out.append(ext(j))
     return out
 
+# clang 21.1.8's frame around the miner's asm form of restore_m(16) (verus_fixkey_pristine_b16 at the next commit): it
+# needs x19-x24 for the positions, words and the four pointers, so it saves three pairs and moves the arguments
+CM16_PRO = ["stp x24, x23, [sp, #-0x30]!", "stp x22, x21, [sp, #0x10]", "mov x21, x3", "stp x20, x19, [sp, #0x20]",
+            "mov x22, x2", "mov x23, x1", "mov x24, x0"]
+CM16_EPI = ["ldp x20, x19, [sp, #0x20]", "ldp x22, x21, [sp, #0x10]", "ldp x24, x23, [sp], #0x30"]
+
+
+def restore_m16i():
+    """restore_m(16) with each journal word loaded into the register of the last position it gives (LDR X), so the
+    miner's form needs 20 registers instead of 24 (one saved pair, no argument moves; modelled by one STP / LDP pair).
+    The words load right after the store that frees their register, and the unpacking follows two stores later, paired
+    with the next group's stores; the last group's unpacking moves into the next batch's loads, after its first twelve"""
+    R = MIDX
+
+    def wl(i, b):
+        return f"ldr x{R[4 * i + 3]}, [x6, #{(64 if i >= 2 else 0) + 16 * b + 8 * (i % 2)}]"
+
+    def ex(i):
+        w = R[4 * i + 3]
+        return [f"and x{R[4 * i]}, x{w}, #0xffff", f"ubfx x{R[4 * i + 1]}, x{w}, #16, #16",
+                f"ubfx x{R[4 * i + 2]}, x{w}, #32, #16", f"lsr x{w}, x{w}, #48"]
+    out = ["stp x19, x20, [sp, #-16]!"] + [wl(i, 0) for i in range(4)] + [x for i in range(4) for x in ex(i)]
+    for b in range(4):
+        if b == 0:
+            out += [f"ldr q{16 + j}, [x3, x{R[j]}, lsl #4]" for j in range(16)]
+        else:
+            out += [f"ldr q{16 + j}, [x3, x{R[j]}, lsl #4]" for j in range(12)] + ex(3)
+            out += [f"ldr q{16 + j}, [x3, x{R[j]}, lsl #4]" for j in range(12, 16)]
+        pend = []
+        for i in range(4):
+            for k in range(4):
+                j = 4 * i + k
+                out.append(f"str q{16 + j}, [x2, x{R[j]}, lsl #4]")
+                if pend:
+                    x = pend.pop(0)
+                    if x:
+                        out.append(x)
+            if b < 3:
+                out.append(wl(i, b + 1))
+                if i < 3:
+                    pend += [None, None] + ex(i)
+        out += [x for x in pend if x]
+    return out + ["ldp x19, x20, [sp], #16"]
+
+
 def restore_x(rk, rp):          # integer registers: address add, LDP X, address add, STP X; four positions per batch,
     sets = [[8, 9, 10, 11], [25, 26, 27, 28]]   # the next batch's positions loaded one batch ahead
     out = journal(0, sets[0])
@@ -382,6 +436,9 @@ def proxy_restore(kind):       # two positions of the other key per round (journ
 add("empty", 0, 1, 4000000, [])
 for k in ['n0', 'q', 'pq', 'd', 'x', 'px', 'split', 'gpr', 'sq', 'spx']:
     add("s_" + k, 1, 1, 500000, stream_unit(k), rept=4)
+for k in ['sd', 'sdp', 'sx']:
+    add("s_" + k, 1, 1, 500000, stream_unit(k), rept=4)
+add("s_sst", 1, 1, 500000, stream_unit('sst'), rept=4, init=[f"add x{XR[k]}, x0, #{256 + 16 * k + 8}" for k in range(8)])
 for k in ['n0', 'q', 'pq', 'd', 'split', 'gpr']:
     add("c_" + k, 2, 2, 500000, chain_unit((8, 9), (10, 11), k) + chain_unit((10, 11), (8, 9), k), rept=2)
 for k in ['q', 'split', 'gpr', 'd']:
@@ -395,6 +452,8 @@ add("r_cb4", 4, 1, 200000, miner_code(CB4, {}), restore=1, joff=48)
 add("r_cb16", 4, 1, 200000, miner_code(CB16, {"x4": "x22", "x5": "x23", "x6": "x24", "x7": "x29"}), restore=1, joff=48)
 add("r_m16", 4, 1, 200000, restore_m(16), restore=1, joff=48)
 add("r_m8", 4, 1, 200000, restore_m(8), restore=1, joff=48)
+add("r_cm16", 4, 1, 200000, CM16_PRO + restore_m(16) + CM16_EPI, restore=1, joff=48)
+add("r_m16i", 4, 1, 200000, restore_m16i(), restore=1, joff=48)
 HI = ["add x1, x0, #1024", "movi v8.2d, #0"]
 h0, _ = haraka_slots(None)
 h4, s4 = haraka_slots(4)
@@ -433,7 +492,8 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  * Every line is cycles per unit net of the empty loop, with instructions and L1 data refills per unit:
  *   s_*   stream: 8 chains of AESE+AESMC / EOR / PMULL2 (32 NEON instructions, issue-bound), plus 8 loads or stores of
  *         one form, one per three slots, into registers nothing reads: n0 none, q LDR Q, pq LDP Q (4 x 2), d LDR D,
- *         x LDR X, px LDP X, split LDR D + LDR X + INS (ncnn's form), gpr LDP X + FMOV D + INS, sq STR Q, spx STP X
+ *         x LDR X, px LDP X, split LDR D + LDR X + INS (ncnn's form), gpr LDP X + FMOV D + INS, sq STR Q, spx STP X,
+ *         sd STR D, sdp STP D (4 x 2), sst a 128-bit value stored as STR D + ST1 of the high lane, sx STR X
  *   c_*   chain: the 2.3 step's latency-bound chain (two dependent PMULL2s, 10 NEON instructions), whose two row
  *         operands come from loads issued one unit earlier (like the row LDP Q at the round head): same forms
  *   k_*   key load on the chain: FMOV X <- acc, AND, load key[index], EOR, PMULL2, EOR; q, split, gpr, d (d is 64 bits
@@ -444,6 +504,9 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  *         cb4 / cb16 = the miner's own compiled _b4 / _b16 (clang 21.1.8, the phone's flags) from the miner's 16-bit
  *         journal; m16 / m8 = hand-scheduled from that journal, 16 / 8 per batch, the next batch's journal words
  *         loaded early and its index arithmetic paired with this batch's stores
+ *         cm16 = m16 inside the frame clang builds around the miner's asm form of it (three saved pairs, four
+ *         argument moves); m16i = m16 with each journal word loaded into its last position's register (20 registers,
+ *         one saved pair)
  *   h*    a Haraka512-like block (5 rounds, 40 AESE+AESMC pairs, 32 mix zips, 20 key LDP Q): h alone; h_q / h_x /
  *         h_x4 with the q / x / x4 restore spread through it; h_x345 / h_x45 / h_x4345 / h_x445 the same only after
  *         the last round key is loaded, with rounds 3-5 / 4-5's keys loaded early (the miner's Haraka reads its keys
@@ -655,10 +718,17 @@ int main(int argc, char **argv)
 			cpu, rq, C("r_q16"), C("r_qo"), rx, C("r_x4"));
 		printf("a53load cpu%d RESTORE BATCHES: the faster of 16 per batch / overlapped saves %.1f cycles per hash against _b4 (%.2f%% of the phone): %s\n",
 			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 11.5 cycles)" : "under 11.5 cycles");
+		printf("a53load cpu%d STORES in the NEON stream, cycles each: STR Q %.2f, STR D %.2f, STP D %.2f per register, split (STR D + ST1 lane) %.2f, STR X %.2f, STP X %.2f\n",
+			cpu, (C("s_sq") - s0) / 8, (C("s_sd") - s0) / 8, (C("s_sdp") - s0) / 8, (C("s_sst") - s0) / 8, (C("s_sx") - s0) / 8, (C("s_spx") - s0) / 8);
+		const double gst = (C("s_sq") - C("s_sst")) / 8;
+		printf("a53load cpu%d KEY STORES (the clhash's 64 per hash) as STR D + ST1 lane: saves %.2f cycles each in the stream, ~%.0f cycles per hash (%.2f%% of the phone): %s\n",
+			cpu, gst, 64 * gst, PH(64 * gst), 64 * gst >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
 		/* (d) the miner's own code: the hand-scheduled forms against the compiled _b4 */
 		const double cb4 = C("r_cb4"), mb = C("r_m16") < C("r_m8") ? C("r_m16") : C("r_m8");
 		printf("a53load cpu%d RESTORE, the miner's code: compiled _b4 %.1f, compiled _b16 %.1f (%+.1f; the miner measured +10.8 per hash, job 0231), hand-scheduled 16 per batch %.1f, 8 per batch %.1f cycles\n",
 			cpu, cb4, C("r_cb16"), C("r_cb16") - cb4, C("r_m16"), C("r_m8"));
+		printf("a53load cpu%d RESTORE with the miner's call frame: m16 in clang's frame %.1f, m16 with in-place journal words %.1f, m8 (no saved registers) %.1f cycles\n",
+			cpu, C("r_cm16"), C("r_m16i"), C("r_m8"));
 		printf("a53load cpu%d RESTORE, hand-scheduled (best: %s) saves %.1f cycles per hash against the compiled _b4 (%.2f%% of the phone): %s%s\n",
 			cpu, C("r_m16") < C("r_m8") ? "16 per batch" : "8 per batch", cb4 - mb, PH(cb4 - mb), cb4 - mb >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)",
 			L1W(C("r_m16") < C("r_m8") ? "r_m16" : "r_m8"));

@@ -176,7 +176,7 @@ def restore_x(rk, rp):          # integer registers: address add, LDP X, address
 
 
 def restore_x4(rk, rk8, rp, rp8):   # integer, journal of byte offsets: two LDR X and two STR X per position, no adds
-    sets = [[8, 9, 10, 11], [1, 25, 29, 30]]
+    sets = [[8, 9, 10, 11], [25, 26, 29, 30]]   # x1 is the Haraka key base in the h variants
     out = journal(0, sets[0])
     for b in range(16):
         r = sets[b % 2]
@@ -230,6 +230,9 @@ def proxy_slots():
 
 
 def proxy_restore(kind):       # two positions of the other key per round (journal offset \o), into keyb (x1)
+    if kind == 'x4':            # byte-offset journal (jo): 64-bit integer loads and stores only, x26 = keyb + 8, x27 = pristine + 8
+        return ["ldp w12, w13, [x6, #\\o]", "ldr x16, [x3, x12]", "ldr x17, [x27, x12]", "ldr x19, [x3, x13]",
+                "ldr x20, [x27, x13]", "str x16, [x1, x12]", "str x17, [x26, x12]", "str x19, [x1, x13]", "str x20, [x26, x13]"]
     if kind == 'q':
         return ["ldp w12, w13, [x6, #\\o]", "ldr q24, [x3, x12, lsl #4]", "ldr q25, [x3, x13, lsl #4]",
                 "str q24, [x1, x12, lsl #4]", "str q25, [x1, x13, lsl #4]"]
@@ -259,14 +262,19 @@ add("h_q", 5, 1, 200000, spread(h0, restore_q("x2", "x3")), restore=1, init=HI)
 add("h_x", 5, 1, 200000, spread(h0, restore_x("x2", "x3")), restore=1, init=HI)
 add("h_x345", 5, 1, 200000, spread(h3, restore_x("x2", "x3"), s3), restore=1, init=HI)
 add("h_x45", 5, 1, 200000, spread(h4, restore_x("x2", "x3"), s4), restore=1, init=HI)
+X4 = restore_x4("x2", "x28", "x3", "x27")
+add("h_x4", 5, 1, 200000, spread(h0, X4), restore=1, joff=32, init=HI)
+add("h_x4345", 5, 1, 200000, spread(h3, X4, s3), restore=1, joff=32, init=HI)
+add("h_x445", 5, 1, 200000, spread(h4, X4, s4), restore=1, joff=32, init=HI)
 macros.append(("PR_N", [x for s in proxy_slots() for x in s]))
-for name, kind in (("PR_Q", 'q'), ("PR_X", 'x')):
+for name, kind in (("PR_Q", 'q'), ("PR_X", 'x'), ("PR_X4", 'x4')):
     items = proxy_restore(kind)
     macros.append((name, items[:1] + spread(proxy_slots(), items[1:], 2)))
 OFFS = ",".join(str(8 * r) for r in range(32))
 add("p", 6, 1, 40000, [f".irp o, {OFFS}", "PR_N \\o", ".endr"])
 add("p_q", 6, 1, 40000, [f".irp o, {OFFS}", "PR_Q \\o", ".endr"], restore=2)
 add("p_x", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X \\o", ".endr"], restore=2)
+add("p_x4", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X4 \\o", ".endr"], restore=2, joff=32)
 
 
 def c(line):
@@ -291,18 +299,21 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  *   r_*   restore of 64 key positions from the pristine copy: q = the miner's _b4 (LDR Q / STR Q, eight per batch),
  *         q16 = sixteen per batch, qo = batches of eight with the next batch's loads before this batch's stores,
  *         x = integer (ADD + LDP X + ADD + STP X, four per batch), x4 = integer from byte offsets (2 LDR X + 2 STR X)
- *   h*    a Haraka512-like block (5 rounds, 40 AESE+AESMC pairs, 32 mix zips, 20 key LDP Q): h alone; h_q / h_x with
- *         the q / x restore spread through it; h_x345 / h_x45 the x restore only after the last round key is loaded,
- *         with rounds 3-5 / 4-5's keys loaded early (the miner's Haraka reads its keys from the mutated key, so the
- *         restore cannot start before its last key load)
+ *   h*    a Haraka512-like block (5 rounds, 40 AESE+AESMC pairs, 32 mix zips, 20 key LDP Q): h alone; h_q / h_x /
+ *         h_x4 with the q / x / x4 restore spread through it; h_x345 / h_x45 / h_x4345 / h_x445 the same only after
+ *         the last round key is loaded, with rounds 3-5 / 4-5's keys loaded early (the miner's Haraka reads its keys
+ *         from the mutated key, so the restore cannot start before its last key load)
  *   p*    a 32-round clhash-like proxy (key loads and stores at indices from the accumulator, the row, the 2.3
- *         chain): p alone, p_q / p_x with two positions of a second key restored per round (plan step 6: restore the
- *         previous nonce's key during this nonce's clhash, two keys used in turn)
- * Verdicts against the adoption bar (user, 2026-12-26: a stable gain of 0.2% of the phone counts, about 23 cycles per
- * A53 hash: an A53 hash is ~3,670 cycles on CPU3 and the four A53s give ~32% of an S8's hashrate): step 4 (split loads)
- * counts if splitting saves 23 cycles over the ~170 128-bit loads per hash that sit off the critical path (0.14 each);
- * steps 5-6 count if the interleaved integer restore saves 23 cycles against the block (or rounds) followed by the
- * fastest Q restore alone. */
+ *         chain): p alone, p_q / p_x / p_x4 with two positions of a second key restored per round (plan step 6: restore
+ *         the previous nonce's key during this nonce's clhash, two keys used in turn)
+ * Memory: the A53's L1 set depends on physical address bit 12 (keyplace.md), so a run whose pages fall badly measures
+ * L1 refills instead (job 0228: ~14 per restore). The buffers are pages picked by their physical frame
+ * (/proc/self/pagemap, root): each 8 KB array gets one page of each colour, the 4 KB ones are spread over both.
+ * Verdicts against the adoption bar (user, 2026-12-26: a stable gain of 0.1% of the phone counts, about 11.5 cycles
+ * per A53 hash: an A53 hash is ~3,670 cycles on CPU3 and the four A53s give ~32% of an S8's hashrate): step 4 (split
+ * loads) counts if splitting saves 11.5 cycles over the ~170 128-bit loads per hash that sit off the critical path;
+ * steps 5-6 count if the interleaved integer restore saves 11.5 cycles against the block (or rounds) followed by the
+ * fastest Q restore alone. Lines from variants with L1 refills are marked: they measure the memory, not the code. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/perf_event.h>
@@ -311,6 +322,8 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -385,17 +398,46 @@ static int counter(uint32_t type, uint64_t config)
 	return (int)syscall(__NR_perf_event_open, &e, 0, -1, -1, 0);
 }
 static uint64_t rd(int f) { uint64_t v = 0; if (f < 0 || read(f, &v, 8) != 8) return 0; return v; }
+enum { NPG = 256 };
+static uint8_t *reg; static int col[NPG]; static char used[NPG];
+#define COL(p) col[((uint8_t *)(p) - reg) / 4096]
+static uint8_t *pick2(int known)   /* two pages in a row, one of each colour */
+{
+	for (int i = 0; i + 1 < NPG; i++) if (!used[i] && !used[i + 1] && (!known || col[i] != col[i + 1])) { used[i] = used[i + 1] = 1; return reg + 4096 * i; }
+	return NULL;
+}
+static uint8_t *pick1(int known, int c)
+{
+	for (int i = 0; i < NPG; i++) if (!used[i] && (!known || col[i] == c)) { used[i] = 1; return reg + 4096 * i; }
+	return NULL;
+}
 static int vi(const char *n) { for (int v = 0; v < NV; v++) if (!strcmp(V[v].name, n)) return v; return 0; }
 static double C(const char *n) { return mc[vi(n)]; }
-/* the adoption bar: 0.2% of an S8 = 23 cycles per A53 hash (3,670 cycles on CPU3, the A53s give ~32% of the phone) */
-#define BAR 23.0
+/* the adoption bar: 0.1% of an S8 = 11.5 cycles per A53 hash (3,670 cycles on CPU3, the A53s give ~32% of the phone) */
+#define BAR 11.5
 static double PH(double cycles) { return 100.0 * cycles / 3670.0 * 0.32; }
+static const char *L1W(const char *n) { return ml[vi(n)] > 1 ? " (L1 refills: this line measures the memory too)" : ""; }
 
 int main(int argc, char **argv)
 {
 	struct ctx c; uint8_t *buf, *key, *keyb, *pri; uint32_t *jr, *jo;
-	if (posix_memalign((void **)&buf, 64, 4096) || posix_memalign((void **)&key, 64, 8192) || posix_memalign((void **)&keyb, 64, 8192)
-			|| posix_memalign((void **)&pri, 64, 8192) || posix_memalign((void **)&jr, 64, NJ * 256) || posix_memalign((void **)&jo, 64, NJ * 256)) return 1;
+	/* pages by physical frame: the A53 L1 set depends on physical bit 12, four 4 KB pages of each colour fit */
+	reg = mmap(NULL, NPG * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (reg == MAP_FAILED) return 1;
+	for (int i = 0; i < NPG; i++) reg[4096 * i] = 1;
+	int known = 1; const int pm = open("/proc/self/pagemap", O_RDONLY);
+	for (int i = 0; i < NPG; i++) {
+		uint64_t e = 0; col[i] = -1;
+		if (pm >= 0 && pread(pm, &e, 8, (off_t)((uintptr_t)(reg + 4096 * i) / 4096) * 8) == 8 && (e >> 63) && (e & ((1ull << 55) - 1))) col[i] = (int)(e & 1);
+		else known = 0;
+	}
+	if (pm >= 0) close(pm);
+	key = pick2(known); pri = pick2(known); keyb = pick2(known);
+	jr = (uint32_t *)pick1(known, 0); jo = (uint32_t *)pick1(known, 0); buf = pick1(known, 1);
+	if (!key || !pri || !keyb || !jr || !jo || !buf) { puts("a53load: no pages of both colours"); return 1; }
+	if (known) printf("a53load: pages by colour (physical bit 12): key %d%d, pristine %d%d, keyb %d%d, journals %d %d, buf %d\n",
+		COL(key), COL(key + 4096), COL(pri), COL(pri + 4096), COL(keyb), COL(keyb + 4096), COL(jr), COL(jo), COL(buf));
+	else puts("a53load: physical frames unknown (no root?): pages in address order, L1 lines may conflict");
 	uint64_t s = 0x9e3779b97f4a7c15ull;
 	for (int i = 0; i < NJ * 64; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; jr[i] = (uint32_t)(s >> 40) & 511; jo[i] = jr[i] * 16; }
 	for (int i = 0; i < 4096; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; buf[i] = (uint8_t)(s >> 32); }
@@ -440,8 +482,8 @@ int main(int argc, char **argv)
 				mc[v] += x / ROUNDS; mi[v] += (ins[v][r] - subi) / u / ROUNDS; ml[v] += l1[v][r] / u / ROUNDS;
 				if (x < lo[v]) lo[v] = x; if (x > hi[v]) hi[v] = x;
 			}
-			printf("a53load cpu%d %-7s %-7s %8.1f cycles per %s (%.1f-%.1f), %7.1f instructions, L1d refills %.2f\n",
-				cpu, FAM[V[v].fam], V[v].name, mc[v], UNIT[V[v].fam], lo[v], hi[v], mi[v], ml[v]);
+			printf("a53load cpu%d %-7s %-7s %8.1f cycles per %s (%.1f-%.1f), %7.1f instructions, L1d refills %.2f%s\n",
+				cpu, FAM[V[v].fam], V[v].name, mc[v], UNIT[V[v].fam], lo[v], hi[v], mi[v], ml[v], ml[v] > 1 ? "  << L1 misses" : "");
 		}
 		if (fd[0] < 0) { printf("a53load cpu%d: no cycle counter, no verdicts\n", cpu); if (argc <= 1) break; continue; }
 		/* (a) cost per 128-bit load (or store), net of the NEON work around it */
@@ -457,25 +499,29 @@ int main(int argc, char **argv)
 		const double bs = sq < spq ? sq : spq, bc = cq < cpq ? cq : cpq;
 		const double gs = bs - (ssp < sgp ? ssp : sgp), gc = bc - (csp < cgp ? csp : cgp), g = gs > gc ? gs : gc;
 		printf("a53load cpu%d STEP 4 (split loads off the critical path): saves %.2f cycles per 128-bit load in the stream, %.2f beside the chain, ~%.0f cycles per hash (%.2f%% of the phone) for 170 loads: %s\n",
-			cpu, gs, gc, 170 * g, PH(170 * g), 170 * g >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
+			cpu, gs, gc, 170 * g, PH(170 * g), 170 * g >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
 		/* (b), (c) restores alone and spread through other work */
 		const double rq = C("r_q"), rx = C("r_x"), h = C("h"), p = C("p");
 		const double rqb = C("r_q16") < C("r_qo") ? C("r_q16") : C("r_qo"), rqbest = rqb < rq ? rqb : rq;
 		printf("a53load cpu%d RESTORE of 64 positions alone: Q _b4 (the miner's) %.1f, Q 16 per batch %.1f, Q overlapped %.1f, integer LDP / STP %.1f, integer from byte offsets %.1f cycles\n",
 			cpu, rq, C("r_q16"), C("r_qo"), rx, C("r_x4"));
 		printf("a53load cpu%d RESTORE BATCHES: the faster of 16 per batch / overlapped saves %.1f cycles per hash against _b4 (%.2f%% of the phone): %s\n",
-			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 23 cycles)" : "under 23 cycles");
-		const char *const HV[] = { "h_q", "h_x", "h_x345", "h_x45", "p_q", "p_x" };
-		for (int k = 0; k < 6; k++) {
-			const double base = k < 4 ? h : p, own = (k == 0 || k == 4) ? rq : rx, add = C(HV[k]) - base;
-			printf("a53load cpu%d SPREAD %-6s costs %6.1f cycles = %5.1f%% of its own restore; saves %+.1f cycles per hash against %s then Q _b4, %+.1f against the fastest Q restore\n",
-				cpu, HV[k], add, 100 * add / own, base + rq - C(HV[k]), k < 4 ? "the block" : "the rounds", base + rqbest - C(HV[k]));
+			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 11.5 cycles)" : "under 11.5 cycles");
+		const char *const HV[] = { "h_q", "h_x", "h_x345", "h_x45", "h_x4", "h_x4345", "h_x445", "p_q", "p_x", "p_x4" };
+		for (int k = 0; k < 10; k++) {
+			const double base = HV[k][0] == 'h' ? h : p, add = C(HV[k]) - base;
+			const double own = strstr(HV[k], "x4") ? C("r_x4") : strstr(HV[k], "_q") ? rq : rx;
+			printf("a53load cpu%d SPREAD %-7s costs %6.1f cycles = %5.1f%% of its own restore; saves %+.1f cycles per hash against %s then Q _b4, %+.1f against the fastest Q restore\n",
+				cpu, HV[k], add, 100 * add / own, base + rq - C(HV[k]), HV[k][0] == 'h' ? "the block" : "the rounds", base + rqbest - C(HV[k]));
 		}
-		const double h5 = C("h_x345") < C("h_x45") ? C("h_x345") : C("h_x45"), g5 = h + rqbest - h5, g6 = p + rqbest - C("p_x");
-		printf("a53load cpu%d STEP 5 (integer restore inside Haraka after its last key load): saves %.1f cycles per hash against the fastest Q restore (%.2f%% of the phone): %s\n",
-			cpu, g5, PH(g5), g5 >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
-		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
-			cpu, g6, PH(g6), ml[vi("p_x")], ml[vi("p")], g6 >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
+		/* implementable forms only: the restore after Haraka's last key load; the best of the integer forms */
+		const char *const F5[] = { "h_x345", "h_x45", "h_x4345", "h_x445" }, *const F6[] = { "p_x", "p_x4" };
+		int b5 = 0, b6 = 0; for (int k = 1; k < 4; k++) if (C(F5[k]) < C(F5[b5])) b5 = k; if (C(F6[1]) < C(F6[0])) b6 = 1;
+		const double g5 = h + rqbest - C(F5[b5]), g6 = p + rqbest - C(F6[b6]);
+		printf("a53load cpu%d STEP 5 (integer restore inside Haraka after its last key load, best form %s): saves %.1f cycles per hash against the fastest Q restore (%.2f%% of the phone): %s%s\n",
+			cpu, F5[b5], g5, PH(g5), g5 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)", L1W(F5[b5]));
+		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round, best form %s): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
+			cpu, F6[b6], g6, PH(g6), ml[vi(F6[b6])], ml[vi("p")], g6 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
 		if (argc <= 1) break;
 	}
 	return 0;

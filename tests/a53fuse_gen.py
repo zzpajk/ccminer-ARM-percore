@@ -15,6 +15,8 @@ divide and its coin-toss branch, 1 is AES). Variants, one pass = 32 rounds of ea
   seq    lanes A and B in turn, each with its own jump (A's tail jumps to B's next body and back)
   pair   one jump per round pair to a body for the pair of cases (6 x 6 = 36), lane A's then lane B's code in it
   fused  the same 36 pair bodies with the two lanes interleaved one instruction (or AESE+AESMC pair) at a time
+  oner, fusedr   one and fused with each lane's rows loaded from memory at every round end: a real two-lane form has
+         no room for both lanes' rows in registers (the one-lane form holds 10 vectors of them, for its 4 row choices)
 Each pass is one hash: it starts with a nonce (the pass counter times a constant into each lane's accumulator) and
 ends with the key restore (the 64 entries it wrote back from the pristine key, which both lanes share, as in the
 miner); without both the cases fell into a short cycle after a few hundred passes, which the A53's branch predictor
@@ -507,8 +509,8 @@ def restore(p, lanes):
     return out
 
 
-def setup(lanes, own_b):
-    """registers from the context (x27): ctx = keya, ja, jxa, keyb, jb, jxb, rows, n"""
+def setup(lanes, own_b, rl=False):
+    """registers from the context (x27): ctx = keya, ja, jxa, keyb, jb, jxb, rows, n. rl: the row tables (x21)"""
     out = ["ldr x9, [x27, #0]", "ldr x10, [x27, #8]", "ldr x11, [x27, #16]", "ldr x13, [x27, #48]",
            "ldp q2, q3, [x13, #0]", "ldp q4, q5, [x13, #32]", "ldr q18, [x13, #64]", "ldr q20, [x13, #80]",
            "mov x16, v3.d[1]", "mov x17, v2.d[1]", "ldr x28, [x27, #56]"]
@@ -517,18 +519,43 @@ def setup(lanes, own_b):
                 "ldp q0, q1, [x13, #128]", "ldp q6, q7, [x13, #160]", "ldr q10, [x13, #96]",
                 "mov x30, v1.d[1]", "mov x5, v0.d[1]"]
         if own_b: out += ["ldr q8, [x13, #64]"]
+    if rl:   # each lane's four rows in memory, 64 bytes each, all four the row-0 values (so the results stay those of one)
+        out += ["mov x21, x13"]
+        for k in range(4):
+            out += [f"stp q2, q3, [x21, #{256 + 64 * k}]", f"stp q4, q5, [x21, #{288 + 64 * k}]"]
+            if lanes == 2: out += [f"stp q0, q1, [x21, #{512 + 64 * k}]", f"stp q6, q7, [x21, #{544 + 64 * k}]"]
+    return out
+
+
+# rows from memory (oner / fusedr): at each round end, once the next round's row offset (selector & 3) * 64 is known,
+# the lane's row address; just before the jump, the four row words (two LDP Q) and the two integer copies the bodies
+# use (x16 / x17: the high words of rows 1 / 0). A real two-lane form has no room for both lanes' rows in registers
+# (the one-lane form keeps 10 vectors of rows for its 4 row choices, and its bodies exist once per row choice).
+RLA = ["ldp q2, q3, [x22, #256]", "ldp q4, q5, [x22, #288]", "ldr x17, [x22, #264]", "ldr x16, [x22, #280]"]
+RLB = ["ldp q0, q1, [x23, #512]", "ldp q6, q7, [x23, #544]", "ldr x5, [x23, #520]", "ldr x30, [x23, #536]"]
+
+
+def rows_from_memory(asm, lanes):
+    out = []
+    for x in asm:
+        if x == "br x7": out += RLA if lanes == 1 else [y for ab in zip(RLA, RLB) for y in ab]
+        out.append(x)
+        if lanes == 1 and x == "ubfiz x3, x2, #6, #2": out.append("add x22, x21, x3")
+        if lanes == 2 and x == "ubfiz x19, x15, #6, #2": out += ["add x22, x21, x3", "add x23, x21, x19"]
     return out
 
 
 def func(name, mode):
     p = name
     asm = [".arch_extension crypto"]
+    rl = mode in ("oner", "fusedr")
+    if rl: mode = mode[:-1]
     lanes = 1 if mode in ("one", "rest1") else 2
     tabs = []
     if mode in ("rest1", "rest2"):   # the pass without its rounds: the nonce and the restore only
         asm += setup(lanes, False) + [f"{p}_pass:"] + (NONCE1 if lanes == 1 else NONCE2) + [f"b {p}_done"]
     elif mode == "one":
-        asm += setup(1, False) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
+        asm += setup(1, False, rl) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
                                   f"{p}_pass:"] + NONCE1 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + TAIL0 + ["br x7"]
         for c in KINDS: asm += exact(c, f"{p}_c{c}", f"{p}_done")
         tabs = [(f"{p}_tab", [f"{p}_c{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
@@ -550,7 +577,7 @@ def func(name, mode):
                 (f"{p}_tabb", [f"{p}_b{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
     else:
         inter = mode == "fused"
-        asm += setup(2, False) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
+        asm += setup(2, False, rl) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
                                   f"{p}_pass:"] + NONCE2 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + \
             [x for x in PTAIL if x not in SHARED]
         for ca in KINDS:
@@ -558,6 +585,7 @@ def func(name, mode):
                 la, lb = Lane(ca, f"{p}_{ca}{cb}a", {}, {}), Lane(cb, f"{p}_{ca}{cb}b", XBF, VBF)
                 asm += [f"{p}_{ca}{cb}:"] + pair_core(la, lb, inter) + ["cmp x8, #0x1f", f"b.eq {p}_done"] + PTAIL + la.fix + lb.fix
         tabs = [(f"{p}_tab", [f"{p}_{CASEMAP[i >> 3]}{CASEMAP[i & 7]}" for i in range(64)])]
+    if rl: asm = rows_from_memory(asm, lanes)
     asm += [f"{p}_done:"] + restore(p, lanes) + ["subs x28, x28, #1", f"b.ne {p}_pass"]
     for t, ents in tabs:
         asm += ['.pushsection .data.rel.ro, \\"aw\\"', ".balign 8", f"{t}:"] + [f".quad {e}" for e in ents] + [".popsection"]
@@ -573,8 +601,8 @@ def func(name, mode):
 }}"""
 
 
-VARS = ["rest1", "rest2", "one", "seq", "pair", "fused"]
-UNITS = {"rest1": 32, "rest2": 64, "one": 32, "seq": 64, "pair": 64, "fused": 64}
+VARS = ["rest1", "rest2", "one", "oner", "seq", "pair", "fused", "fusedr"]
+UNITS = {"rest1": 32, "rest2": 64, "one": 32, "oner": 32, "seq": 64, "pair": 64, "fused": 64, "fusedr": 64}
 
 
 out = []
@@ -589,7 +617,8 @@ print(r"""/* a53fuse CPU...: would a two-lane dispatch with pair bodies speed up
  * of the miner. tools/phone-perf.sh mode "jump" with sels COMMIT:a53fuse builds it (clang -O2) and runs it as root on
  * each listed cpu. The round bodies are the miner's own code (the form 252622536, clang 21 with the Cortex-A55
  * schedule): one = lane A alone as compiled; seq = two lanes in turn, a jump per round each; pair = one jump per
- * round pair to a body for both cases, lane A's code then lane B's; fused = the same with both lanes interleaved.
+ * round pair to a body for both cases, lane A's code then lane B's; fused = the same with both lanes interleaved;
+ * oner / fusedr = one / fused with the rows loaded from memory every round, as a real two-lane form would need.
  * Cycles per lane-round. The keys are pages picked by physical colour (bit 12, the A53's L1 set). */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -613,6 +642,7 @@ print("static const struct { const char *name; void (*f)(struct ctx *); int unit
 for v in VARS:
     print(f'\t{{ "{v}", {v}, {UNITS[v]}, {sizes[v]} }},')
 print("};")
+print("enum { " + ", ".join(f"I_{v.upper()} = {i}" for i, v in enumerate(VARS)) + " };")
 print(r"""enum { NV = sizeof(V) / sizeof(V[0]), ROUNDS = 8, PASSES = 20000, NC = 4 };
 static int fd[NC] = { -1, -1, -1, -1 };
 static int counter(uint32_t type, uint64_t config)
@@ -699,11 +729,15 @@ int main(int argc, char **argv)
 			printf("  %-6s %8.2f cycles per lane-round (%.2f - %.2f), %6.2f instr, IPC %.2f, L1 refills %.3f, branch misses %.3f\n",
 				V[v].name, m[0][v], lo[v], hi[v], m[1][v], m[0][v] > 0 ? m[1][v] / m[0][v] : 0, m[2][v], m[3][v]);
 		}
-		/* net of the pass overhead (nonce and key restore): V[0] = rest1 for one lane, V[1] = rest2 for two */
-		const double one = m[0][2] - m[0][0], sq = m[0][3] - m[0][1], pr = m[0][4] - m[0][1], fu = m[0][5] - m[0][1];
+		/* net of the pass overhead (nonce and key restore): rest1 for one lane, rest2 for two */
+		const double r1 = m[0][I_REST1], r2 = m[0][I_REST2], one = m[0][I_ONE] - r1, sq = m[0][I_SEQ] - r2,
+			pr = m[0][I_PAIR] - r2, fu = m[0][I_FUSED] - r2, oner = m[0][I_ONER] - r1, fur = m[0][I_FUSEDR] - r2;
 		printf("a53fuse cpu%d: rounds only (net of the restore): one lane %.2f, two lanes in turn %.2f, pair jump %.2f, fused pair %.2f cycles per lane-round: %+.1f%% / %+.1f%% / %+.1f%% vs one lane\n",
 			cpu, one, sq, pr, fu, 100.0 * (sq / one - 1), 100.0 * (pr / one - 1), 100.0 * (fu / one - 1));
-		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f cycles per lane-round (%+.1f%%)\n", cpu, m[0][2], m[0][5], 100.0 * (m[0][5] / m[0][2] - 1));
+		printf("a53fuse cpu%d: rows loaded every round (net of the restore): one lane %.2f (%+.2f), fused pair %.2f (%+.2f): the fused pair with its rows from memory %+.1f%% vs one lane with its rows in registers\n",
+			cpu, oner, oner - one, fur, fur - fu, 100.0 * (fur / one - 1));
+		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f (%+.1f%%), fused pair with its rows from memory %.2f (%+.1f%%) cycles per lane-round\n",
+			cpu, m[0][I_ONE], m[0][I_FUSED], 100.0 * (m[0][I_FUSED] / m[0][I_ONE] - 1), m[0][I_FUSEDR], 100.0 * (m[0][I_FUSEDR] / m[0][I_ONE] - 1));
 	}
 	return 0;
 }

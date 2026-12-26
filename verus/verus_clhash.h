@@ -76,9 +76,13 @@ static inline void verus_fixkey_pristine_b4(const uint16_t * __restrict fixrand,
  * cycles and the loads of a step wait less on the index loads in front of them: tests/a53restore.c (s8-e22501 0226)
  * restores 64 positions in 288 cycles four rounds per step and in 258 eight per step. Not a clhash bit. */
 #if defined(__aarch64__)
-/* all sixteen loads before the first store: without it clang interleaves them through four registers (a rolling _b4) */
-#define VERUS_B16_ORDER(v) __asm__("" : "+w"(v[0]), "+w"(v[1]), "+w"(v[2]), "+w"(v[3]), "+w"(v[4]), "+w"(v[5]), "+w"(v[6]), "+w"(v[7]), \
-		"+w"(v[8]), "+w"(v[9]), "+w"(v[10]), "+w"(v[11]), "+w"(v[12]), "+w"(v[13]), "+w"(v[14]), "+w"(v[15]))
+/* all sixteen loads before the first store: without it clang interleaves them through four registers (a rolling _b4).
+ * Two statements because gcc allows 30 operands per asm: the first waits for all sixteen loads, the second for the first. */
+#define VERUS_B16_ORDER(v) do { \
+		__asm__("" : "+w"(v[0]), "+w"(v[1]), "+w"(v[2]), "+w"(v[3]), "+w"(v[4]), "+w"(v[5]), "+w"(v[6]), "+w"(v[7]) \
+			: "w"(v[8]), "w"(v[9]), "w"(v[10]), "w"(v[11]), "w"(v[12]), "w"(v[13]), "w"(v[14]), "w"(v[15])); \
+		__asm__("" : "+w"(v[8]), "+w"(v[9]), "+w"(v[10]), "+w"(v[11]), "+w"(v[12]), "+w"(v[13]), "+w"(v[14]), "+w"(v[15]) : "w"(v[0])); \
+	} while (0)
 #else
 #define VERUS_B16_ORDER(v) ((void)0)
 #endif

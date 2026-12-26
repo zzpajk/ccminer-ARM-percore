@@ -1083,7 +1083,88 @@ FORCE_INLINE verus_ediv verus_ediv0c(uint64_t selv, const __m128i *rs, const __m
 }
 /* PI >= 0 (rows in registers, VERUS_RREG): selector & 3 is known at compile time, so every row word is read at a fixed
  * place of pbuf_copy, which the caller keeps in registers. */
-template<int SEL, int FIXC = -1, int PI = -1, bool EXTK = false, bool EKEYS = false, bool SASM = false>
+/* SEL bit 15 (32768) with rows in registers, "DREM" (VERUS_SEL1=964232 = 931464 + bit 15; S8 max-effort pass, 2026-12-26):
+ * case 0x18's remainder one chain step later. On the in-order Cortex-A53 the MSUB right behind its SDIV holds every later
+ * instruction until the remainder is in acc (the phone's cycle samples: ~4% of an A53 hash at the divides, ~9 per hash),
+ * although the next step's key load, its arm branch and its PMULL don't need the remainder. Here a divide arm only starts its divide and leaves dividend and quotient in g_d / g_q; the next step does the
+ * MSUB: a divide arm after its own dividend (the divider is busy until then anyway), a PMULL arm wherever the compiler
+ * puts it before the SQRDMULH that reads acc (job 0250: the A53's divider holds issue, work after an SDIV overlaps only
+ * ~2 cycles of it, so what this saves is the MSUB -> INS -> EOR chain that used to stall the next step: 1-5 cycles per
+ * divide in the a53div test), the chain's end after the last step. Remainders wait in g_m (the low 32 bits that the
+ * reference's _mm_cvtsi32_si128 keeps) until a PMULL arm or the end puts them into acc. Each step exists twice, entered
+ * after a divide arm (p*, one divide pending) or not (c*), so no arm tests a flag. The empty asm statements keep the MSUB
+ * behind the next dividend and hide the quotient, so the compiler can't turn d - q * b back into one remainder. The
+ * divisor is never -1 or 0 (case 0x18: bits 3 and 4 set, bit 2 clear). A function of its own: its labels would otherwise
+ * be compiled (and only then dropped) in every instantiation of the round code, ~+200 MB per piece with clang 21.
+ * Entered at round R (R + 1 rounds); key word of round r: prand[R - r]; returns with f_ok = the last round's onekey. */
+template<int SEL, int R, bool G>
+FORCE_INLINE void verus_g18_chain(__m128i &acc, __m128i &f_ok, const __m128i *prand, const uint64_t selector,
+		const __m128i preB, const __m128i preS, const __m128i *pbuf, const __m128i *pbsf)
+{
+	static_assert((SEL & VERUS_V23) && !(SEL & (2 | 8388608 | VERUS_R18 | VERUS_R18T | VERUS_V23AT)), "DREM: the plain 2.3 divide arm only");
+	const __m128i *const f_end = prand + R;
+	uint64_t g_d = 0; int64_t g_q = 0; uint32_t g_m = 0;
+	/* G (SEL bit 21 with bit 15, VERUS_SEL1=3061384): each dividend from an integer load of the key word's low half,
+	 * issued next to the step's LDR Q (volatile, so the compiler doesn't turn it back into an FMOV from that vector),
+	 * XORed with the row's low half, held in a general register for the whole chain; the vector XOR + FMOV of the
+	 * divide arm go (an FMOV to a general register waits ~3 cycles on the A53). */
+	const uint64_t g_rb = G ? *(const verus_u64_alias *)pbuf : 0, g_rs = G ? *(const verus_u64_alias *)pbsf : 0;
+	(void)g_rb; (void)g_rs;
+#define VERUS_G18_B ((SEL & 512) ? preB : _mm_load_si128_emu(pbuf))
+#define VERUS_G18_S ((SEL & 512) ? preS : _mm_load_si128_emu(pbsf))
+#define VERUS_G18_DIV ((int64_t)(int32_t)(uint32_t)selector)
+#define VERUS_G18_MSUB (g_m ^= (uint32_t)g_d - (uint32_t)g_q * (uint32_t)VERUS_G18_DIV)
+#define VERUS_G18(r, n) \
+	c##r: { \
+		__m128i onekey = _mm_load_si128_emu(f_end - (r)); \
+		const uint64_t klo_ = G ? *(volatile const uint64_t *)(const void *)(f_end - (r)) : 0; (void)klo_; \
+		if (VERUS_ABL_INNER(selector, r)) { \
+			onekey = _mm_xor_si128_emu(onekey, ((r) & 1 ? VERUS_G18_B : VERUS_G18_S)); \
+			g_d = G ? klo_ ^ ((r) & 1 ? g_rb : g_rs) : (uint64_t)_mm_cvtsi128_si64(onekey); \
+			g_q = (int64_t)g_d / VERUS_G18_DIV; __asm__("" : "+r"(g_q)); \
+			f_ok = onekey; \
+			goto p##n; \
+		} else { \
+			const __m128i add1 = _mm_xor_si128_emu(onekey, ((r) & 1 ? VERUS_G18_S : VERUS_G18_B)); \
+			onekey = _mm_clmulepi64_si128_emu(add1, add1, 0x10); \
+			acc = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, onekey), acc); \
+			f_ok = onekey; \
+			goto c##n; \
+		} } \
+	p##r: { \
+		__m128i onekey = _mm_load_si128_emu(f_end - (r)); \
+		const uint64_t klo_ = G ? *(volatile const uint64_t *)(const void *)(f_end - (r)) : 0; (void)klo_; \
+		if (VERUS_ABL_INNER(selector, r)) { \
+			onekey = _mm_xor_si128_emu(onekey, ((r) & 1 ? VERUS_G18_B : VERUS_G18_S)); \
+			const uint64_t d_ = G ? klo_ ^ ((r) & 1 ? g_rb : g_rs) : (uint64_t)_mm_cvtsi128_si64(onekey); \
+			__asm__("" : "+r"(g_q) : "r"(d_)); \
+			VERUS_G18_MSUB; \
+			g_d = d_; g_q = (int64_t)d_ / VERUS_G18_DIV; __asm__("" : "+r"(g_q)); \
+			f_ok = onekey; \
+			goto p##n; \
+		} else { \
+			const __m128i add1 = _mm_xor_si128_emu(onekey, ((r) & 1 ? VERUS_G18_S : VERUS_G18_B)); \
+			VERUS_G18_MSUB; \
+			onekey = _mm_clmulepi64_si128_emu(add1, add1, 0x10); \
+			acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(g_m)); g_m = 0; \
+			acc = _mm_xor_si128_emu(_mm_mulhrs_epi16_emu(acc, onekey), acc); \
+			f_ok = onekey; \
+			goto c##n; \
+		} }
+	switch (R) { case 7: goto c7; case 6: goto c6; case 5: goto c5; case 4: goto c4; case 3: goto c3; case 2: goto c2; case 1: goto c1; default: goto c0; }
+	VERUS_G18(7, 6) VERUS_G18(6, 5) VERUS_G18(5, 4) VERUS_G18(4, 3) VERUS_G18(3, 2) VERUS_G18(2, 1) VERUS_G18(1, 0) VERUS_G18(0, e)
+	pe:
+	VERUS_G18_MSUB;
+	acc = _mm_xor_si128_emu(acc, _mm_cvtsi32_si128_emu(g_m));
+	ce:
+	return;
+#undef VERUS_G18
+#undef VERUS_G18_MSUB
+#undef VERUS_G18_DIV
+#undef VERUS_G18_S
+#undef VERUS_G18_B
+}
+template<int SEL, int FIXC = -1, int PI = -1, bool EXTK = false, bool EKEYS = false, bool SASM = false, bool DREM = false, bool DGPR = false>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
 		uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex, uint64_t presel = 0,
@@ -1633,7 +1714,9 @@ if (SEL & 2) {
 					const uint64_t bits_ = (selector >> 28) & ((2ULL << (r)) - 1); \
 					f_rm = ((SEL & VERUS_R18) || (bits_ & (bits_ - 1))) ? UINT64_MAX / f_rb : 0; \
 				} \
-				__asm__ volatile(""); goto verus_f18_##r;
+				__asm__ volatile(""); \
+				if constexpr (DREM) { verus_g18_chain<SEL, r, DGPR>(acc, f_ok, prand, selector, preB, preS, pbuf, pbsf); goto verus_f18_tail; } \
+				goto verus_f18_##r;
 				VERUS_S18(7) VERUS_S18(6) VERUS_S18(5) VERUS_S18(4) VERUS_S18(3) VERUS_S18(2) VERUS_S18(1) VERUS_S18(0)
 #undef VERUS_S18
 			}
@@ -1731,6 +1814,7 @@ if (SEL & 2) {
 			} }
 			VERUS_F18(7) VERUS_F18(6) VERUS_F18(5) VERUS_F18(4) VERUS_F18(3) VERUS_F18(2) VERUS_F18(1) VERUS_F18(0)
 #undef VERUS_F18
+			verus_f18_tail: __attribute__((unused));   /* DREM chains (verus_g18_chain) end here */
 			{ const __m128i vy_last = _mm_xor_si128_emu(VPRE_Y, acc);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
 			  VST_PX(f_ok);
 			  VST_PR(vy_last); }
@@ -2067,7 +2151,12 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 	 * selector & 3 and read the row words at fixed places of rr, which the compiler keeps in registers (rr is only
 	 * read at fixed places). The 0x14 / 0x18 chains exist once per round count, as in the threaded dispatch (bit
 	 * 4096), and read the row words from memory (pcb). Every body ends with its own copy of the next jump. */
-	constexpr int TS = (SEL | 4096) & ~(8192 | 16384);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
+	constexpr int TS = (SEL | 4096) & ~(8192 | 16384 | 32768 | 2097152);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
+	/* SEL bit 15 (32768) here: case 0x18's remainder one chain step later (DREM, verus_g18_chain); bit 21 (2097152) with
+	 * it: that chain's dividends from integer loads (DGPR). Their meanings elsewhere (the early divide, the early
+	 * *prandex load) are never used by these forms. */
+	constexpr bool DR = (SEL & 32768) != 0, DG = (SEL & 2097152) != 0;
+	static_assert(!DG || DR, "rows in registers: bit 21 needs bit 15");
 	/* SEL bit 14 (16384) here (VERUS_SEL1=939656 with the b8 restore): the 2.3 step and the round's key stores in a
 	 * fixed instruction order (verus_v23_step_asm). Bit 14's early divide is never used by these forms. */
 	constexpr bool SA = (SEL & 16384) != 0;
@@ -2111,7 +2200,7 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 #define VERUS_RR_AFTER { if (++i == 32) goto verus_rr_done; VERUS_RR_NEXT }
 #define VERUS_RR_B(c, p) verus_rr_##c##_##p: verus_round_port2_2<(PK ? TS : (TS & ~512)), c, p, PK, EK, SA>(acc, i, rs, rr, keyMask, fr, fre, gp, gpx, selv, \
 	nullptr, nullptr, nullptr, nullptr, __m128i{}, false, verus_ediv{ 0, 0 }, kx, ky); VERUS_RR_AFTER
-#define VERUS_RR_C(t) verus_rr_c##t: verus_round_port2_2<TS, t, -1, PK, EK, SA>(acc, i, rs, pcb, keyMask, fr, fre, gp, gpx, selv, \
+#define VERUS_RR_C(t) verus_rr_c##t: verus_round_port2_2<TS, t, -1, PK, EK, SA, DR, DG>(acc, i, rs, pcb, keyMask, fr, fre, gp, gpx, selv, \
 	nullptr, nullptr, nullptr, nullptr, __m128i{}, false, verus_ediv{ 0, 0 }, kx, ky); VERUS_RR_AFTER
 	VERUS_RR_NEXT
 	VERUS_RR_B(0, 0) VERUS_RR_B(0, 1) VERUS_RR_B(0, 2) VERUS_RR_B(0, 3)
@@ -2382,6 +2471,8 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #endif
 }
 #if VERUS_GROUP(1)
+/* VERUS_SEL1=964232 (with the b8 restore): 931464 + case 0x18's remainder one chain step later (SEL bit 15 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 0>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<2, 1>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2521,6 +2612,8 @@ template void verusclhash_port2_2_xN<1, (1152 | VERUS_V23AT) | VERUS_V23>(void *
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(4)
+/* VERUS_SEL1=3061384 (with the b8 restore): 964232 with that chain's dividends from integer loads (SEL bit 21 with bit 15) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 2097152) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18T) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL=167779712: 33561984 with the reciprocal on the signed dividend (SEL bit 27, SMULH) */
 template void verusclhash_port2_2_xN<2, (7296 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

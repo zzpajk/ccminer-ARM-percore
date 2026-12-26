@@ -24,9 +24,14 @@ HEAD = r'''/* a53div CPU...: does the Cortex-A53 keep issuing independent instru
  *   def18    a divide arm only starts its divide. The next step does the msub: a divide arm before its own sdiv (the
  *            divider is busy until then anyway), a PMULL arm after its pmull2, just before the sqrdmulh that reads acc;
  *            the visit's end after the last step. Remainders wait in w13 until a PMULL arm or the end folds them in.
+ *   defb18   def18 with the msub first in a PMULL arm (job 0250 showed the divider holds issue: work after an sdiv overlaps
+ *            only ~2 cycles of it, so the msub's chain to acc should start as soon as the divide is done)
+ *   curc18   cur18 with the dividend from an integer load of the key word (next to the step's LDR Q) ^ the row's low word
+ *            in x16 / x17, instead of EOR + FMOV from the vector
+ *   defc18   defb18 with that integer dividend
  * Streams: pred (bits 32-39 = 01010101: divide, PMULL, ...), rand (random), alld (every step divides), allm (none).
- * Both forms must return the same value for each stream (checked). Output per step: cycles, branch misses,
- * instructions; per divide: what def18 saves. */
+ * All forms must return the same value for each stream (checked). Output per step: cycles, branch misses,
+ * instructions; per divide: what each form saves against cur18. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/perf_event.h>
@@ -48,8 +53,8 @@ uint64_t dv_novl16(const uint64_t *v, uint64_t n);
 uint64_t dv_iser16(const uint64_t *v, uint64_t n);
 uint64_t dv_iovl16(const uint64_t *v, uint64_t n);
 /* part 2: x0 = selectors (one per visit), x1 = visits, x2 = key data (16 KB + 1 KB), x3 = rows (32 bytes) */
-uint64_t dv_cur18(const uint64_t *sel, uint64_t n, const void *key, const void *buf);
-uint64_t dv_def18(const uint64_t *sel, uint64_t n, const void *key, const void *buf);
+#define DV2(f) uint64_t dv_##f(const uint64_t *sel, uint64_t n, const void *key, const void *buf);
+DV2(cur18) DV2(def18) DV2(defb18) DV2(curc18) DV2(defc18)
 
 __asm__(
 "	.text\n"
@@ -69,8 +74,8 @@ typedef uint64_t (*dv1)(const uint64_t *, uint64_t);
 typedef uint64_t (*dv2)(const uint64_t *, uint64_t, const void *, const void *);
 static const dv1 F1[] = { dv_div0, dv_nser16, dv_novl16, dv_iser16, dv_iovl16 };
 static const char *const F1N[] = { "div0", "nser16", "novl16", "iser16", "iovl16" };
-static const dv2 F2[] = { dv_cur18, dv_def18 };
-static const char *const F2N[] = { "cur18", "def18" };
+static const dv2 F2[] = { dv_cur18, dv_def18, dv_defb18, dv_curc18, dv_defc18 };
+static const char *const F2N[] = { "cur18", "def18", "defb18", "curc18", "defc18" };
 static const char *const SN[NS] = { "pred", "rand", "alld", "allm" };
 static const double DIVS[NS] = { 4, 4, 8, 0 };   /* divides per visit (rand: 4 on average) */
 #define NF1 ((int)(sizeof(F1) / sizeof(F1[0])))
@@ -151,10 +156,12 @@ int main(int argc, char **argv)
 				printf("a53div cpu%d %-6s %s: %6.2f cycles per step (%.2f-%.2f), %.3f branch misses, %.2f instructions%s\n", cpu, F2N[f], SN[j],
 					m2[f], lo, hi, mean(b2[f][j]), mean(i2[f][j]), r2[f][j] != r2[0][j] ? "  RESULT DIFFERS" : "");
 			}
-			if (DIVS[j] > 0)
-				printf("a53div cpu%d %s: def18 - cur18 %+.2f cycles per step = %+.2f per divide\n", cpu, SN[j], m2[1] - m2[0], (m2[1] - m2[0]) * STEPS / DIVS[j]);
-			else
-				printf("a53div cpu%d %s: def18 - cur18 %+.2f cycles per step (no divides)\n", cpu, SN[j], m2[1] - m2[0]);
+			for (int f = 1; f < NF2; f++) {
+				if (DIVS[j] > 0)
+					printf("a53div cpu%d %s: %s - cur18 %+.2f cycles per step = %+.2f per divide\n", cpu, SN[j], F2N[f], m2[f] - m2[0], (m2[f] - m2[0]) * STEPS / DIVS[j]);
+				else
+					printf("a53div cpu%d %s: %s - cur18 %+.2f cycles per step (no divides)\n", cpu, SN[j], F2N[f], m2[f] - m2[0]);
+			}
 		}
 		if (argc <= 1) break;
 	}
@@ -191,39 +198,59 @@ def part1():
     return out
 
 
+FORMS2 = ('cur', 'def', 'defb', 'curc', 'defc')
+
+
 def part2():
     out = []
-    for form in ('cur', 'def'):
+    for form in FORMS2:
+        dfr = form.startswith('def')          # remainder one step later
+        early = form in ('defb', 'defc')     # ... and first in the next PMULL arm (not after its pmull2)
+        gpr = form.endswith('c')             # dividend from an integer load of the key word ^ the row word in x16 / x17
         name = form + '18'
         out += ['.p2align 6', '.global dv_%s' % name, '.type dv_%s, %%function' % name, 'dv_%s:' % name,
                 'movi v19.16b, #0', 'mov x12, #0', 'mov w13, #0',
                 '.p2align 6', '%s_visit:' % form,
                 'ldr x9, [x0], #8', 'add x12, x12, #1', 'and x10, x12, #15', 'add x4, x2, x10, lsl #10',
-                'sxtw x15, w9', 'ldp q20, q21, [x3]', 'b %s_c0' % form]
+                'sxtw x15, w9', 'ldp q20, q21, [x3]']
+        if gpr:
+            out += ['ldr x16, [x3]', 'ldr x17, [x3, #16]']
+        out += ['b %s_c0' % form]
         for k in range(8):
             rd, rm = ('v20', 'v21') if k & 1 else ('v21', 'v20')
+            xr = 'x16' if k & 1 else 'x17'
             n = k + 1
             for st in ('c', 'p'):
                 lab = '%s_%s%d' % (form, st, k)
-                out += ['.p2align 4', lab + ':', 'ldr q22, [x4, #%d]' % (16 * k), 'tbz x9, #%d, %sm' % (32 + k, lab)]
+                out += ['.p2align 4', lab + ':', 'ldr q22, [x4, #%d]' % (16 * k)]
+                if gpr:
+                    out += ['ldr x5, [x4, #%d]' % (16 * k)]
+                out += ['tbz x9, #%d, %sm' % (32 + k, lab)]
                 # divide arm
-                if form == 'cur':
-                    out += ['eor v22.16b, v22.16b, %s.16b' % rd, 'fmov x6, d22', 'movi v23.2d, #0', 'sdiv x7, x6, x15',
-                            'msub w6, w7, w15, w6', 'mov v23.s[0], w6', 'eor v19.16b, v23.16b, v19.16b']
+                dvd = (['eor x6, x5, %s' % xr] if gpr else ['eor v22.16b, v22.16b, %s.16b' % rd, 'fmov x6, d22'])
+                if not dfr:
+                    out += dvd + ['movi v23.2d, #0', 'sdiv x7, x6, x15', 'msub w6, w7, w15, w6', 'mov v23.s[0], w6',
+                                  'eor v19.16b, v23.16b, v19.16b']
                 elif st == 'c':
-                    out += ['eor v22.16b, v22.16b, %s.16b' % rd, 'fmov x6, d22', 'sdiv x7, x6, x15']
+                    out += dvd + ['sdiv x7, x6, x15']
                 else:
-                    out += ['eor v22.16b, v22.16b, %s.16b' % rd, 'fmov x10, d22', 'msub w6, w7, w15, w6',
-                            'eor w13, w13, w6', 'mov x6, x10', 'sdiv x7, x6, x15']
+                    out += [x.replace('x6,', 'x10,', 1) for x in dvd] + ['msub w6, w7, w15, w6', 'eor w13, w13, w6',
+                                                                       'mov x6, x10', 'sdiv x7, x6, x15']
                 out += ['b %s_p%d' % (form, n)]
                 # PMULL arm
-                out += [lab + 'm:', 'eor v22.16b, v22.16b, %s.16b' % rm, 'dup v23.2d, v22.d[0]', 'pmull2 v22.1q, v22.2d, v23.2d']
-                if form == 'def' and st == 'p':
-                    out += ['msub w6, w7, w15, w6', 'eor w13, w13, w6', 'movi v24.2d, #0', 'mov v24.s[0], w13',
-                            'eor v19.16b, v24.16b, v19.16b', 'mov w13, #0']
+                out += [lab + 'm:']
+                if dfr and st == 'p' and early:
+                    out += ['msub w6, w7, w15, w6', 'eor v22.16b, v22.16b, %s.16b' % rm, 'eor w13, w13, w6',
+                            'dup v23.2d, v22.d[0]', 'movi v24.2d, #0', 'pmull2 v22.1q, v22.2d, v23.2d',
+                            'mov v24.s[0], w13', 'eor v19.16b, v24.16b, v19.16b', 'mov w13, #0']
+                else:
+                    out += ['eor v22.16b, v22.16b, %s.16b' % rm, 'dup v23.2d, v22.d[0]', 'pmull2 v22.1q, v22.2d, v23.2d']
+                    if dfr and st == 'p':
+                        out += ['msub w6, w7, w15, w6', 'eor w13, w13, w6', 'movi v24.2d, #0', 'mov v24.s[0], w13',
+                                'eor v19.16b, v24.16b, v19.16b', 'mov w13, #0']
                 out += ['sqrdmulh v22.8h, v19.8h, v22.8h', 'eor v19.16b, v22.16b, v19.16b', 'b %s_c%d' % (form, n)]
         out += ['.p2align 4', '%s_c8:' % form, 'b %s_tail' % form, '%s_p8:' % form]
-        if form == 'def':
+        if dfr:
             out += ['msub w6, w7, w15, w6', 'eor w13, w13, w6', 'movi v24.2d, #0', 'mov v24.s[0], w13',
                     'eor v19.16b, v24.16b, v19.16b', 'mov w13, #0']
         out += ['%s_tail:' % form, 'subs x1, x1, #1', 'b.ne %s_visit' % form, 'fmov x0, d19', 'eor x0, x0, x13', 'ret']

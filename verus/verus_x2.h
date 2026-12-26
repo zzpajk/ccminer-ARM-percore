@@ -73,7 +73,8 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 			|| CS == (A53V23 | 16777216) || CS == (A53V23 | 33554432) || CS == (A53V23 | 536870912)
 			|| CS == (A53V23 | VERUS_DEFER) || CS == (A53V23 | VERUS_DEFER | 131072) || CS == (A53V23 | VERUS_RREG)
 			|| CS == (A53V23 | 512) || CS == (A53V23 | VERUS_RREG | 512) || CS == (A53V23 | VERUS_RREG | 512 | 4096) || CS == (A53V23 | VERUS_RREG | 524288) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192)
-			|| CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 16384) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 16384));
+			|| CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 16384) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 16384)
+			|| CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 2097152));
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	__m128i *dv[3] = { L[0].gp, (__m128i *)L[0].pristine, L[0].gpx };   /* defer: other key, pristine copy, previous journal */
 	__m128i **const gpa = DEFER ? dv : gp;

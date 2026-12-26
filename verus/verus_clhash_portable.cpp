@@ -1615,7 +1615,7 @@ if (SEL & 2) {
 				acc = _mm_xor_si128_emu(acc, vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(clprodc), vreinterpretq_u64_s64(aesv)))); \
 				f_aes += 1 - bit; \
 			} else if (VERUS_ABL_INNER(selector, r)) { \
-				const __m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbuf : pbsf); \
+				const __m128i temp2 = ((r) & 1 ? VPRE_B : VPRE_S); \
 				const __m128i add1 = _mm_xor_si128_emu(onekey, temp2); \
 				const __m128i clprod1 = _mm_clmulepi64_si128_emu(add1, add1, 0x10); \
 				acc = _mm_xor_si128_emu(clprod1, acc); \
@@ -1629,7 +1629,7 @@ if (SEL & 2) {
 				MIX2_EMU(onekey, temp2); \
 				acc = _mm_xor_si128_emu(acc, _mm_xor_si128_emu(onekey, temp2)); \
 			} else { \
-				__m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbsf : pbuf); \
+				__m128i temp2 = ((r) & 1 ? VPRE_S : VPRE_B); \
 				const uint64_t roundidx = f_aes++ << 2; \
 				AES2(onekey, temp2, roundidx); \
 				MIX2_EMU(onekey, temp2); \
@@ -1666,7 +1666,7 @@ if (SEL & 2) {
 				acc = vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(accd), vreinterpretq_u64_s64(accc))); \
 				f_ok = vreinterpretq_s64_u64(vbslq_u64(m, vreinterpretq_u64_s64(okd), vreinterpretq_u64_s64(okc))); \
 			} else if (VERUS_ABL_INNER(selector, r)) { \
-				const __m128i temp2 = _mm_load_si128_emu((r) & 1 ? pbuf : pbsf); \
+				const __m128i temp2 = ((r) & 1 ? VPRE_B : VPRE_S); \
 				onekey = _mm_xor_si128_emu(onekey, temp2); \
 				const int32_t divisor = (uint32_t)selector; \
 				const int64_t dividend = _mm_cvtsi128_si64(onekey); \
@@ -2000,6 +2000,9 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 	 * read at fixed places). The 0x14 / 0x18 chains exist once per round count, as in the threaded dispatch (bit
 	 * 4096), and read the row words from memory (pcb). Every body ends with its own copy of the next jump. */
 	constexpr int TS = SEL | 4096;   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
+	/* SEL bit 9 (512) here: only the chains preload (VERUS_SEL1=263816). A chain body then reads pbuf / pbsf once at
+	 * its top instead of once per step: clang 21 gives each step's two arms their own LDR Q of the word (8 chain
+	 * visits per hash, up to 8 steps each), used 1-3 instructions later. The short-case bodies keep the rows in rr. */
 	__m128i *const rs = (__m128i *)random[0];
 	uint16_t * __restrict const fr = fixrand_in[0], * __restrict const fre = fixrandex_in[0];
 	__m128i *const gp = g_prand_in[0], *const gpx = g_prandex_in[0];
@@ -2024,7 +2027,7 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 	uint64_t i = 0, selv;
 #define VERUS_RR_NEXT { selv = (uint64_t)_mm_cvtsi128_si64_emu(acc); goto *tab[verus_rr_index(selv)]; }
 #define VERUS_RR_AFTER { if (++i == 32) goto verus_rr_done; VERUS_RR_NEXT }
-#define VERUS_RR_B(c, p) verus_rr_##c##_##p: verus_round_port2_2<TS, c, p>(acc, i, rs, rr, keyMask, fr, fre, gp, gpx, selv); VERUS_RR_AFTER
+#define VERUS_RR_B(c, p) verus_rr_##c##_##p: verus_round_port2_2<(TS & ~512), c, p>(acc, i, rs, rr, keyMask, fr, fre, gp, gpx, selv); VERUS_RR_AFTER
 #define VERUS_RR_C(t) verus_rr_c##t: verus_round_port2_2<TS, t>(acc, i, rs, pcb, keyMask, fr, fre, gp, gpx, selv); VERUS_RR_AFTER
 	VERUS_RR_NEXT
 	VERUS_RR_B(0, 0) VERUS_RR_B(0, 1) VERUS_RR_B(0, 2) VERUS_RR_B(0, 3)
@@ -2355,6 +2358,11 @@ template void verusclhash_port2_2_xN<2, 640>(void **, const unsigned char **, ui
 template void verusclhash_port2_2_xN<2, 643>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 675>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
+/* VERUS_SEL1=263808 / 263816: the A53's 263296 / 263304 with SEL bit 9 (preload). 263808: every round loads *prand,
+ * *prandex, *pbuf and *pbsf in front of its case jump, and the 0x14 / 0x18 chain steps use the preloaded row words
+ * instead of loading them once per step. 263816: rows in registers, only the chains preload. Testing aids. */
+template void verusclhash_port2_2_xN<1, (1152 | 512) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(2)
 /* one lane (single-nonce cores through the same round code, VERUS_SEL1) */

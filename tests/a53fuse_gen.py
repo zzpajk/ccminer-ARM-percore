@@ -17,6 +17,8 @@ divide and its coin-toss branch, 1 is AES). Variants, one pass = 32 rounds of ea
   fused  the same 36 pair bodies with the two lanes interleaved one instruction (or AESE+AESMC pair) at a time
   oner, fusedr   one and fused with each lane's rows loaded from memory at every round end: a real two-lane form has
          no room for both lanes' rows in registers (the one-lane form holds 10 vectors of them, for its 4 row choices)
+  onem, fusedm   the same rows loaded inside the bodies instead, where a compiler puts them (words 0 / 1 at the top,
+         words 2 / 3 before the 2.3 step); onem is close to the miner's rows-from-memory form 263296
 Each pass is one hash: it starts with a nonce (the pass counter times a constant into each lane's accumulator) and
 ends with the key restore (the 64 entries it wrote back from the pristine key, which both lanes share, as in the
 miner); without both the cases fell into a short cycle after a few hundred passes, which the A53's branch predictor
@@ -394,8 +396,10 @@ def rename(x, xm, vm):
     return re.sub(r"\b([xw])(\d+)\b", lambda m: m.group(1) + str(xm.get(int(m.group(2)), int(m.group(2)))), x)
 
 
-def exact(case, pfx, done, brto=None, xm=None, vm=None):
-    """the body as compiled, branch targets as labels; brto replaces the final br register; done = exit label"""
+def exact(case, pfx, done, brto=None, xm=None, vm=None, ml=False):
+    """the body as compiled, branch targets as labels; brto replaces the final br register; done = exit label;
+    ml: the rows loaded inside the body, as with the rows in memory (RMA at its top, RMA2 before the first use of
+    row words 2 / 3 or the branch to the p == q fixup, which reads row word 2)"""
     body = B[case]; xm = xm or {}; vm = vm or {}
     tg = set(t for _, x in body for t in [target(x)] if t is not None and t != DONE)
     out = [f"{pfx}:"]
@@ -407,6 +411,11 @@ def exact(case, pfx, done, brto=None, xm=None, vm=None):
         x = rename(x, xm, vm)
         if x.startswith("br ") and brto: x = "br " + brto
         out.append(x)
+    if ml:
+        ibr = next(i for i, (a, x) in enumerate(body) if x.startswith("br "))
+        fixl = f"b.eq {pfx}_{body[ibr + 1][0]:x}"
+        k = next(i for i, x in enumerate(out) if re.search(r"\bv[45]\.", x) or x == fixl)
+        out = out[:1] + RMA + out[1:k] + [RMA2] + out[k:]
     return out
 
 
@@ -458,6 +467,18 @@ class Lane:
         self.post = [ren(u) for u in ([] if cut is None else units[cut:])]
         self.block = ren(block)
         self.fix = [f"{pfx}_fix:", rename("mov v19.16b, v4.16b", xm, vm), f"b {pfx}_back"]
+        self.pfx = pfx
+
+    def rows_in_body(self, top, mid, words23):
+        """the rows loaded inside the body (fusedm): top as the first units, mid before the first unit that reads row
+        words 2 / 3 or branches to the p == q fixup (which reads row word 2)"""
+        uses = lambda u: any(re.search(words23, y) or y == f"b.eq {self.pfx}_fix" for y in u)
+        self.pre = [[x] for x in top] + self.pre
+        k = next((i for i, u in enumerate(self.pre) if uses(u)), None)
+        if k is not None: self.pre.insert(k, [mid]); return
+        if self.block and uses(self.block): self.pre.append([mid]); return
+        k = next(i for i, u in enumerate(self.post) if uses(u))
+        self.post.insert(k, [mid])
 
 
 def merge(ua, ub, inter):
@@ -533,12 +554,18 @@ def setup(lanes, own_b, rl=False):
 # (the one-lane form keeps 10 vectors of rows for its 4 row choices, and its bodies exist once per row choice).
 RLA = ["ldp q2, q3, [x22, #256]", "ldp q4, q5, [x22, #288]", "ldr x17, [x22, #264]", "ldr x16, [x22, #280]"]
 RLB = ["ldp q0, q1, [x23, #512]", "ldp q6, q7, [x23, #544]", "ldr x5, [x23, #520]", "ldr x30, [x23, #536]"]
+# rows from memory loaded inside the bodies instead (onem / fusedm), where a compiler puts them: row words 0 / 1 and
+# the integer copies at the top of the lane's code, row words 2 / 3 before the 2.3 step (their first use)
+RMA = ["ldp q2, q3, [x22, #256]", "ldr x17, [x22, #264]", "ldr x16, [x22, #280]"]
+RMA2 = "ldp q4, q5, [x22, #288]"
+RMB = ["ldp q0, q1, [x23, #512]", "ldr x5, [x23, #520]", "ldr x30, [x23, #536]"]
+RMB2 = "ldp q6, q7, [x23, #544]"
 
 
-def rows_from_memory(asm, lanes):
+def rows_from_memory(asm, lanes, at_jump=True):
     out = []
     for x in asm:
-        if x == "br x7": out += RLA if lanes == 1 else [y for ab in zip(RLA, RLB) for y in ab]
+        if x == "br x7" and at_jump: out += RLA if lanes == 1 else [y for ab in zip(RLA, RLB) for y in ab]
         out.append(x)
         if lanes == 1 and x == "ubfiz x3, x2, #6, #2": out.append("add x22, x21, x3")
         if lanes == 2 and x == "ubfiz x19, x15, #6, #2": out += ["add x22, x21, x3", "add x23, x21, x19"]
@@ -548,16 +575,16 @@ def rows_from_memory(asm, lanes):
 def func(name, mode):
     p = name
     asm = [".arch_extension crypto"]
-    rl = mode in ("oner", "fusedr")
-    if rl: mode = mode[:-1]
+    rl, ml = mode in ("oner", "fusedr"), mode in ("onem", "fusedm")
+    if rl or ml: mode = mode[:-1]
     lanes = 1 if mode in ("one", "rest1") else 2
     tabs = []
     if mode in ("rest1", "rest2"):   # the pass without its rounds: the nonce and the restore only
         asm += setup(lanes, False) + [f"{p}_pass:"] + (NONCE1 if lanes == 1 else NONCE2) + [f"b {p}_done"]
     elif mode == "one":
-        asm += setup(1, False, rl) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
+        asm += setup(1, False, rl or ml) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
                                   f"{p}_pass:"] + NONCE1 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + TAIL0 + ["br x7"]
-        for c in KINDS: asm += exact(c, f"{p}_c{c}", f"{p}_done")
+        for c in KINDS: asm += exact(c, f"{p}_c{c}", f"{p}_done", ml=ml)
         tabs = [(f"{p}_tab", [f"{p}_c{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
     elif mode == "seq":
         tb = [rename(x, XB, VB) for x in TAIL0]
@@ -577,15 +604,16 @@ def func(name, mode):
                 (f"{p}_tabb", [f"{p}_b{CASEMAP[(i >> 2) & 7]}" for i in range(256)])]
     else:
         inter = mode == "fused"
-        asm += setup(2, False, rl) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
+        asm += setup(2, False, rl or ml) + [f"adrp x12, {p}_tab", f"add x12, x12, :lo12:{p}_tab",
                                   f"{p}_pass:"] + NONCE2 + ["mov x8, #0", "mov x6, #1", "mov v18.d[0], x6"] + \
             [x for x in PTAIL if x not in SHARED]
         for ca in KINDS:
             for cb in KINDS:
                 la, lb = Lane(ca, f"{p}_{ca}{cb}a", {}, {}), Lane(cb, f"{p}_{ca}{cb}b", XBF, VBF)
+                if ml: la.rows_in_body(RMA, RMA2, r"\bv[45]\."); lb.rows_in_body(RMB, RMB2, r"\bv[67]\.")
                 asm += [f"{p}_{ca}{cb}:"] + pair_core(la, lb, inter) + ["cmp x8, #0x1f", f"b.eq {p}_done"] + PTAIL + la.fix + lb.fix
         tabs = [(f"{p}_tab", [f"{p}_{CASEMAP[i >> 3]}{CASEMAP[i & 7]}" for i in range(64)])]
-    if rl: asm = rows_from_memory(asm, lanes)
+    if rl or ml: asm = rows_from_memory(asm, lanes, at_jump=rl)
     asm += [f"{p}_done:"] + restore(p, lanes) + ["subs x28, x28, #1", f"b.ne {p}_pass"]
     for t, ents in tabs:
         asm += ['.pushsection .data.rel.ro, \\"aw\\"', ".balign 8", f"{t}:"] + [f".quad {e}" for e in ents] + [".popsection"]
@@ -601,8 +629,9 @@ def func(name, mode):
 }}"""
 
 
-VARS = ["rest1", "rest2", "one", "oner", "seq", "pair", "fused", "fusedr"]
-UNITS = {"rest1": 32, "rest2": 64, "one": 32, "oner": 32, "seq": 64, "pair": 64, "fused": 64, "fusedr": 64}
+VARS = ["rest1", "rest2", "one", "oner", "onem", "seq", "pair", "fused", "fusedr", "fusedm"]
+UNITS = {"rest1": 32, "rest2": 64, "one": 32, "oner": 32, "onem": 32, "seq": 64, "pair": 64, "fused": 64, "fusedr": 64,
+         "fusedm": 64}
 
 
 out = []
@@ -731,13 +760,17 @@ int main(int argc, char **argv)
 		}
 		/* net of the pass overhead (nonce and key restore): rest1 for one lane, rest2 for two */
 		const double r1 = m[0][I_REST1], r2 = m[0][I_REST2], one = m[0][I_ONE] - r1, sq = m[0][I_SEQ] - r2,
-			pr = m[0][I_PAIR] - r2, fu = m[0][I_FUSED] - r2, oner = m[0][I_ONER] - r1, fur = m[0][I_FUSEDR] - r2;
+			pr = m[0][I_PAIR] - r2, fu = m[0][I_FUSED] - r2, oner = m[0][I_ONER] - r1, fur = m[0][I_FUSEDR] - r2,
+			onem = m[0][I_ONEM] - r1, fum = m[0][I_FUSEDM] - r2;
 		printf("a53fuse cpu%d: rounds only (net of the restore): one lane %.2f, two lanes in turn %.2f, pair jump %.2f, fused pair %.2f cycles per lane-round: %+.1f%% / %+.1f%% / %+.1f%% vs one lane\n",
 			cpu, one, sq, pr, fu, 100.0 * (sq / one - 1), 100.0 * (pr / one - 1), 100.0 * (fu / one - 1));
 		printf("a53fuse cpu%d: rows loaded every round (net of the restore): one lane %.2f (%+.2f), fused pair %.2f (%+.2f): the fused pair with its rows from memory %+.1f%% vs one lane with its rows in registers\n",
 			cpu, oner, oner - one, fur, fur - fu, 100.0 * (fur / one - 1));
-		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f (%+.1f%%), fused pair with its rows from memory %.2f (%+.1f%%) cycles per lane-round\n",
-			cpu, m[0][I_ONE], m[0][I_FUSED], 100.0 * (m[0][I_FUSED] / m[0][I_ONE] - 1), m[0][I_FUSEDR], 100.0 * (m[0][I_FUSEDR] / m[0][I_ONE] - 1));
+		printf("a53fuse cpu%d: rows loaded in the bodies (net of the restore): one lane %.2f (%+.2f), fused pair %.2f (%+.2f): the fused pair with its rows from memory %+.1f%% vs one lane with its rows in registers\n",
+			cpu, onem, onem - one, fum, fum - fu, 100.0 * (fum / one - 1));
+		printf("a53fuse cpu%d: with the restore: one lane %.2f, fused pair %.2f (%+.1f%%), with its rows loaded at the round end %.2f (%+.1f%%) or in the bodies %.2f (%+.1f%%) cycles per lane-round\n",
+			cpu, m[0][I_ONE], m[0][I_FUSED], 100.0 * (m[0][I_FUSED] / m[0][I_ONE] - 1), m[0][I_FUSEDR], 100.0 * (m[0][I_FUSEDR] / m[0][I_ONE] - 1),
+			m[0][I_FUSEDM], 100.0 * (m[0][I_FUSEDM] / m[0][I_ONE] - 1));
 	}
 	return 0;
 }

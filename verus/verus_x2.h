@@ -50,7 +50,18 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	/* j32 (SEL bit 16 without goto / lean, 32-bit journal): bit 17 picks the restore code, it is not a clhash bit there */
 	constexpr bool J32 = (SEL & 65536) && !(SEL & (2048 | 8192));
 	static_assert(!J32 || (SEL & 128), "the 32-bit journal (SEL bit 16) needs the pristine restore (bit 128)");
-	constexpr int CS = SEL & ~(256 | 262144 | VERUS_PACKBUF | (J32 ? 131072 : 0));   /* bits that matter to the clhash rounds */
+	/* b16 (SEL bit 17 with the batch bit 18, without lean / goto / j32): the restore eight rounds per step, not a clhash bit either */
+	constexpr bool B16 = (SEL & 131072) && (SEL & 262144) && !(SEL & (2048 | 8192 | 65536));
+	static_assert(!B16 || (SEL & 128), "the b16 restore (SEL bits 17 + 18) needs the pristine restore (bit 128)");
+	constexpr int CS = SEL & ~(256 | 262144 | VERUS_PACKBUF | ((J32 || B16) ? 131072 : 0));   /* bits that matter to the clhash rounds */
+	/* S8 A53 (one lane, CS 1152 | V23): the default, its 32-bit journal form (bit 16) and the 2.3 test forms whose inner
+	 * clhash is pinned out of line below: bit 19 fold index (VERUS_SEL1=787584), bit 24 AES row (17040512), bit 25 0x18
+	 * reciprocal (33817728), bit 29 round constant in NEON (537134208); the b16 restore (394368) shares the default's
+	 * clhash (bit 17 is stripped from CS). Without the pin LTO inlined all four test forms
+	 * (scans of 4.3-4.6 KB against the default's 1.6 KB, s8-e22501 0204), so they started ~2.6% behind the default. */
+	constexpr int A53V23 __attribute__((unused)) = 1152 | VERUS_V23;
+	constexpr bool A53PIN __attribute__((unused)) = N == 1 && (CS == A53V23 || CS == (A53V23 | 65536) || CS == (A53V23 | 524288)
+			|| CS == (A53V23 | 16777216) || CS == (A53V23 | 33554432) || CS == (A53V23 | 536870912));
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	for (int l = 0; l < N; l++) {
 		unsigned char *b = L[l].buf;
@@ -75,8 +86,9 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 #if defined(__clang__) && __clang_major__ >= 15
 	/* S8 A53 default (one lane, CS 1152 | V23, and its 32-bit journal form): keep the inner clhash out of line. Builds where LTO inlined it into
 	 * verus_scan_lanes ran ~2.6% more cycles per hash on the A53 at the same instruction count (job 0136,
-	 * deaa572 vs deaa572 + this); in today's builds LTO already keeps it separate, so this only pins that. */
-	if constexpr (N == 1 && (CS == (1152 | VERUS_V23) || CS == (1152 | 65536 | VERUS_V23))) {
+	 * deaa572 vs deaa572 + this); in today's builds LTO already keeps it separate, so this only pins that.
+	 * The A53 2.3 test forms (A53PIN above) get the same pin, so a test compares like with like. Testing aids only. */
+	if constexpr (A53PIN) {
 		[[clang::noinline]] verusclhash_port2_2_xN<N, CS>(rs, bf, 511, fr, fre, gp, gpx, im);
 	} else
 #endif
@@ -118,12 +130,16 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 		for (int l = 0; l < N; l++) [[clang::noinline]] verus_fixkey_pristine_j32sh(L[l].fixrand, L[l].key, L[l].pristine);
 	} else if constexpr (J32) {
 		for (int l = 0; l < N; l++) [[clang::noinline]] verus_fixkey_pristine_j32(L[l].fixrand, L[l].key, L[l].pristine);
+	} else if constexpr (B16) {   /* out of line like the default's _b4, so that only the restore code differs */
+		for (int l = 0; l < N; l++) [[clang::noinline]] verus_fixkey_pristine_b16(L[l].fixrand, L[l].fixrandex, L[l].key, L[l].pristine);
 	} else
 #endif
 	if (J32 && (SEL & 131072))
 		for (int l = 0; l < N; l++) verus_fixkey_pristine_j32sh(L[l].fixrand, L[l].key, L[l].pristine);
 	else if (J32)
 		for (int l = 0; l < N; l++) verus_fixkey_pristine_j32(L[l].fixrand, L[l].key, L[l].pristine);
+	else if (B16)
+		for (int l = 0; l < N; l++) verus_fixkey_pristine_b16(L[l].fixrand, L[l].fixrandex, L[l].key, L[l].pristine);
 	else if (SJ && (SEL & 262144))
 		for (int l = 0; l < N; l++) verus_fixkey_pristine_sel_b4(L[l].fixrand, L[l].key, L[l].pristine);
 	else if (SJ)

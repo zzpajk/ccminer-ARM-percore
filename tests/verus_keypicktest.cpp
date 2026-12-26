@@ -8,7 +8,8 @@
  * The probe scans with Htarg = 0, which a hash with a zero top word still passes. Nothing it finds may reach the live
  * work: zero_hash() runs a work whose nonce ZERO_NONCE has such a hash (found by a search over 2^32 hashes) as a share,
  * as a share above the pool target, and with a new job arriving at that very hash. Built with
- * -DVERUS_KEYPICK_HTARG=0xffffffffu every hash of the probe is such a hit. */
+ * -DVERUS_KEYPICK_HTARG=0xffffffffu every hash of the probe is such a hit. KT_SEL1=N runs that VERUS_SEL1 instead of 263296
+ * (263552 / 394624: the restore inside the next nonce's clhash, two working keys in turn). */
 #include <stdarg.h>
 #include <pthread.h>
 #include "../verus/verusscan.cpp"
@@ -104,11 +105,12 @@ static void *zero_hash(void *p)
 int main(int argc, char **argv)
 {
 	const int works = argc > 1 ? atoi(argv[1]) : 200; long bad = 0, hashes = 0;
-	setenv("VERUS_LANES", "1", 1); setenv("VERUS_SEL1", "263296", 1); setenv("VERUS_V23", KT_V23 ? "1" : "0", 1);
+	const char *ks = getenv("KT_SEL1");
+	setenv("VERUS_LANES", "1", 1); setenv("VERUS_SEL1", ks ? ks : "263296", 1); setenv("VERUS_V23", KT_V23 ? "1" : "0", 1);
 	const char *e = getenv("VERUS_KEYPICK"), *p = getenv("KT_PART"); const int part = p ? (int)strtol(p, NULL, 16) : 0xd03;
 	const char *b = getenv("KT_BIG"); const bool s8 = !b || strcmp(b, "0") != 0;
 	const bool on = e ? atoi(e) > 0 : part == 0xd03 && s8;
-	char mode[48]; if (e) snprintf(mode, sizeof(mode), "%s", e); else snprintf(mode, sizeof(mode), "unset, part %03x%s", part, s8 ? " with M2" : "");
+	char mode[64]; if (e) snprintf(mode, sizeof(mode), "%s%s%s", e, ks ? ", VERUS_SEL1=" : "", ks ? ks : ""); else snprintf(mode, sizeof(mode), "unset, part %03x%s", part, s8 ? " with M2" : "");
 	if (!e) {                                     /* this core's own default, as if every CPU were of the given type */
 		int sel; unsetenv("VERUS_SEL1"); verus_lanes_for_this_core(0, &sel);
 		for (int i = 0; i < 1024; i++) { g_impl[i] = 0x41; g_part[i] = (uint16_t)part; }

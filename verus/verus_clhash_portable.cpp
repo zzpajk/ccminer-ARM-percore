@@ -19,8 +19,8 @@
 
 
 /* VERUS_SPLIT (set by build-verus.sh): this file is compiled in pieces, because all lane-code instantiations in one
- * compiler run need more than 2 GB of memory, which the 4 GB phones do not have. verus_clhash_part1.cpp ... part6.cpp
- * include this file with VERUS_PART = 1 ... 6: such a part holds only the instantiations in its VERUS_GROUP. The file
+ * compiler run need more than 2 GB of memory, which the 4 GB phones do not have. verus_clhash_part1.cpp ... part7.cpp
+ * include this file with VERUS_PART = 1 ... 7: such a part holds only the instantiations in its VERUS_GROUP. The file
  * itself is part 0: the last group and everything that is not a template. The parts are linked in the order of the
  * groups, this file last, so the binary is byte for byte the one a single compiler run gives (checked 2026-12-24).
  * Without VERUS_SPLIT everything is compiled here (tests, old builds). CI fails when a piece needs too much memory
@@ -68,7 +68,7 @@
 #define VERUS_DEFER 256   /* SEL bit 8 with one lane: the other key's restore inside the clhash rounds (as in verus_clhash.h) */
 #define VERUS_RREG 8   /* SEL bit 3 with one lane: the 2.3 rows in registers (as in verus_clhash.h) */
 /* SEL bit 24 with rows in registers (VERUS_RRT55, S8 max-effort pass 2026-12-26): only names the forms instantiated in
- * piece 6 (verus_clhash_part6.cpp), whose functions clang schedules with its Cortex-A55 model instead of the A53 model
+ * pieces 6 and 7 (verus_clhash_part6.cpp / part7.cpp), whose functions clang schedules with its Cortex-A55 model instead of the A53 model
  * of the -mtune=cortex-a53 build (same instructions and target features). That A53 model gives every NEON instruction a
  * latency of 6 cycles (LLVM AArch64SchedA53.td), where the S8's A53 runs a dependent EOR in about 1 (the a53load chain
  * test); the A55 model (EOR 1, DUP 2, PMULL 3) is closer, and the in-order A53 runs the order it is given (the whole
@@ -139,6 +139,9 @@
  * before their use, and an in-order Cortex-A53 waits for each such 128-bit load (case 0x10 and the 0x14 AES arm in the
  * A53 forms). Not volatile and no outputs but s0: the keys stay plain loads that later code may reuse. */
 #define AES2K(s0, s1, rci) { const __m128i k0_ = rc[rci], k1_ = rc[(rci) + 1], k2_ = rc[(rci) + 2], k3_ = rc[(rci) + 3]; \
+  __asm__("" : "+w"(s0) : "w"(k0_), "w"(k1_), "w"(k2_), "w"(k3_)); \
+  s0 = _mm_aesenc_si128(s0, k0_); s1 = _mm_aesenc_si128(s1, k1_); s0 = _mm_aesenc_si128(s0, k2_); s1 = _mm_aesenc_si128(s1, k3_); }
+#define AES2K0(s0, s1, k0v) { const __m128i k0_ = (k0v), k1_ = rc[1], k2_ = rc[2], k3_ = rc[3]; \
   __asm__("" : "+w"(s0) : "w"(k0_), "w"(k1_), "w"(k2_), "w"(k3_)); \
   s0 = _mm_aesenc_si128(s0, k0_); s1 = _mm_aesenc_si128(s1, k1_); s0 = _mm_aesenc_si128(s0, k2_); s1 = _mm_aesenc_si128(s1, k3_); }
 
@@ -1039,32 +1042,57 @@ FORCE_INLINE uint64_t verus_rr_index(uint64_t selector)
  * an LDR Q holds issue 2). Here both extracts issue in the LSR's shadow, the first key load fills the BFXIL -> load gap
  * and the jump-table load goes out as soon as its index is ready, so the jump resolves ~3 cycles sooner. Needs the
  * key loads in front of the jump (bits 12 + 9) and the constant key mask 511 (bit 19). */
-template<bool INC>
+/* SEL bit 26 with bit 25 ("RCT"): the 2.3 step's round constant rc = {i + 1, -1} stays in one register for the whole
+ * hash; the round end writes the next round's i + 1 into its low lane (one INS in the BFXIL's wait), so no round makes
+ * it (MOVI all-ones + ADD + INS, two NEON instructions on a NEON-bound body).
+ * SEL bit 27 with bit 25 ("TP"): the bodies take the two key positions (p, q) and the chains' row offset (r, bytes)
+ * from the round end instead of extracting them again after the jump: case 0x10 and the chains start their key and
+ * row loads one ADD after the jump (the UBFX -> ADD -> LDP start waited ~3 cycles more in the 0254 samples). */
+template<bool INC, bool RC, bool TP>
 FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const void *const *tab, uint64_t &selv,
-		__m128i &kx, __m128i &ky, const void *&tgt, uint64_t &i)
+		__m128i &kx, __m128i &ky, const void *&tgt, uint64_t &i, __m128i &rcv, uint64_t &p, uint64_t &q, uint64_t &r)
 {
 #if defined(__aarch64__)
-	uint64_t ix, p, q;
-#define VERUS_RR_TAIL_ASM(inc) \
-	__asm__("fmov %[s], %d[a]\n\t" inc \
+	uint64_t ix, j;
+#define VERUS_RR_TAIL_T(inc, ins, tpi) "fmov %[s], %d[a]\n\t" inc \
 		"lsr %[ix], %[s], #56\n\t" \
 		"ubfx %[p], %[s], #5, #9\n\t" \
-		"ubfx %[q], %[s], #32, #9\n\t" \
-		"bfxil %[ix], %[s], #0, #5\n\t" \
+		"ubfx %[q], %[s], #32, #9\n\t" ins \
+		"bfxil %[ix], %[s], #0, #5\n\t" tpi \
 		"ldr %q[kx], [%[rs], %[p], lsl #4]\n\t" \
 		"ldr %[t], [%[tab], %[ix], lsl #3]\n\t" \
-		"ldr %q[ky], [%[rs], %[q], lsl #4]" \
-		: [s] "=&r"(selv), [ix] "=&r"(ix), [p] "=&r"(p), [q] "=&r"(q), [t] "=&r"(tgt), [kx] "=&w"(kx), [ky] "=&w"(ky), \
-		  [i] "+r"(i) \
-		: [a] "w"(acc), [rs] "r"(rs), [tab] "r"(tab), "m"(*(const __m128i (*)[512])rs))
-	/* INC: the next round's count, in the selector move's shadow (clang put its ADD between the loads and the jump) */
-	if (INC) VERUS_RR_TAIL_ASM("add %[i], %[i], #1\n\t"); else VERUS_RR_TAIL_ASM("");
-#undef VERUS_RR_TAIL_ASM
+		"ldr %q[ky], [%[rs], %[q], lsl #4]"
+#define VERUS_RR_TAIL_O [s] "=&r"(selv), [ix] "=&r"(ix), [p] "=&r"(p), [q] "=&r"(q), [t] "=&r"(tgt), [kx] "=&w"(kx), [ky] "=&w"(ky), [i] "+r"(i)
+#define VERUS_RR_TAIL_I [a] "w"(acc), [rs] "r"(rs), [tab] "r"(tab), "m"(*(const __m128i (*)[512])rs)
+#define VERUS_RR_TAIL_INC "add %[i], %[i], #1\n\t"   /* the next round's count, in the selector move's shadow */
+#define VERUS_RR_TAIL_RCA "add %[j], %[i], #2\n\tadd %[i], %[i], #1\n\t"
+#define VERUS_RR_TAIL_RCI "mov %[rc].d[0], %[j]\n\t"
+#define VERUS_RR_TAIL_TPI "ubfiz %[r], %[s], #6, #2\n\t"
+	if (!INC) {
+		if (TP) __asm__(VERUS_RR_TAIL_T("", "", VERUS_RR_TAIL_TPI) : VERUS_RR_TAIL_O, [r] "=&r"(r) : VERUS_RR_TAIL_I);
+		else __asm__(VERUS_RR_TAIL_T("", "", "") : VERUS_RR_TAIL_O : VERUS_RR_TAIL_I);
+	} else if (RC && TP) __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_RCA, VERUS_RR_TAIL_RCI, VERUS_RR_TAIL_TPI)
+		: VERUS_RR_TAIL_O, [j] "=&r"(j), [rc] "+w"(rcv), [r] "=&r"(r) : VERUS_RR_TAIL_I);
+	else if (RC) __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_RCA, VERUS_RR_TAIL_RCI, "")
+		: VERUS_RR_TAIL_O, [j] "=&r"(j), [rc] "+w"(rcv) : VERUS_RR_TAIL_I);
+	else if (TP) __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_INC, "", VERUS_RR_TAIL_TPI) : VERUS_RR_TAIL_O, [r] "=&r"(r) : VERUS_RR_TAIL_I);
+	else __asm__(VERUS_RR_TAIL_T(VERUS_RR_TAIL_INC, "", "") : VERUS_RR_TAIL_O : VERUS_RR_TAIL_I);
+	(void)j;
+#undef VERUS_RR_TAIL_T
+#undef VERUS_RR_TAIL_O
+#undef VERUS_RR_TAIL_I
+#undef VERUS_RR_TAIL_INC
+#undef VERUS_RR_TAIL_RCA
+#undef VERUS_RR_TAIL_RCI
+#undef VERUS_RR_TAIL_TPI
 #else
 	if (INC) i++;
+	if (INC && RC) rcv = _mm_set_epi64x_emu((uint64_t)-1, i + 1);
 	selv = (uint64_t)_mm_cvtsi128_si64_emu(acc);
-	kx = _mm_load_si128_emu(rs + ((selv >> 5) & 511));
-	ky = _mm_load_si128_emu(rs + ((selv >> 32) & 511));
+	p = (selv >> 5) & 511; q = (selv >> 32) & 511;
+	if (TP) r = (selv & 3) << 6;
+	kx = _mm_load_si128_emu(rs + p);
+	ky = _mm_load_si128_emu(rs + q);
 	tgt = tab[verus_rr_index(selv)];
 #endif
 }
@@ -1209,13 +1237,14 @@ FORCE_INLINE void verus_g18_chain(__m128i &acc, __m128i &f_ok, const __m128i *pr
 #undef VERUS_G18_S
 #undef VERUS_G18_B
 }
-template<int SEL, int FIXC = -1, int PI = -1, bool EXTK = false, bool EKEYS = false, bool SASM = false, bool DREM = false, bool DGPR = false>
+template<int SEL, int FIXC = -1, int PI = -1, bool EXTK = false, bool EKEYS = false, bool SASM = false, bool DREM = false, bool DGPR = false, bool TPTR = false>
 FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *randomsource,
 		const __m128i *pbuf_copy, uint64_t keyMask, uint16_t * __restrict fixrand,
 		uint16_t * __restrict fixrandex, __m128i *g_prand, __m128i *g_prandex, uint64_t presel = 0,
 		__m128i *xprand = nullptr, __m128i *xprandex = nullptr, const __m128i *xpbuf = nullptr, const __m128i *xpbsf = nullptr,
 		const __m128i rcv = __m128i{}, const bool ediv = false, const verus_ediv ed = verus_ediv{ 0, 0 },
-		const __m128i kpx = __m128i{}, const __m128i kpy = __m128i{})   /* EXTK with bit 512: *prand / *prandex, loaded by the caller */
+		const __m128i kpx = __m128i{}, const __m128i kpy = __m128i{},   /* EXTK with bit 512: *prand / *prandex, loaded by the caller */
+		const uint64_t tpi = 0, const uint64_t tpx = 0, const uint64_t trb = 0)   /* TPTR: both key positions and the row's byte offset, from the caller */
 {
 	__m128i const *pbuf, *pbsf;
 
@@ -1252,11 +1281,11 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			verus_u32_alias *j32 = (verus_u32_alias *)fixrand + 2 * i;
 			j32[0] = (uint32_t)((selector >> 5) & keyMask); j32[1] = (uint32_t)((selector >> 32) & keyMask);
 		} else {
-		fixrand[i]  = (uint16_t) ((selector >> 5) & keyMask);
-		fixrandex[i] = (uint16_t) ((selector >>32) & keyMask);
+		fixrand[i]  = (uint16_t) (TPTR ? tpi : ((selector >> 5) & keyMask));
+		fixrandex[i] = (uint16_t) (TPTR ? tpx : ((selector >>32) & keyMask));
 		}
-		__m128i *prand = (SEL & 8192) ? xprand : randomsource + (((SEL & 2048) || J32) ? ((selector >> 5) & keyMask) : (uint64_t)fixrand[i]);
-		__m128i *prandex = (SEL & 8192) ? xprandex : randomsource + (((SEL & 2048) || J32) ? ((selector >> 32) & keyMask) : (uint64_t)fixrandex[i]);
+		__m128i *prand = (SEL & 8192) ? xprand : randomsource + (TPTR ? tpi : ((SEL & 2048) || J32) ? ((selector >> 5) & keyMask) : (uint64_t)fixrand[i]);
+		__m128i *prandex = (SEL & 8192) ? xprandex : randomsource + (TPTR ? tpx : ((SEL & 2048) || J32) ? ((selector >> 32) & keyMask) : (uint64_t)fixrandex[i]);
 		/* 2.3: the values this round stores, handed to the step in registers instead of reloaded (bit-exact:
 		 * when prand == prandex the step's *prand ^ *prandex is 0, see verus_v23_step_r) */
 		__m128i v23_pr = _mm_setzero_si128(), v23_px = _mm_setzero_si128();
@@ -1275,7 +1304,8 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 
 
 		// select random start and order of pbuf processing
-		pbuf = (SEL & 8192) ? xpbuf : (SEL & VERUS_V23) ? pbuf_copy + ((SEL & VERUS_V23AT) ? 8 : 4) * (PI >= 0 ? (uint64_t)PI : (selector & 3)) : pbuf_copy + (selector & 3);
+		pbuf = (SEL & 8192) ? xpbuf : (TPTR && PI < 0) ? (const __m128i *)((const char *)pbuf_copy + trb)
+			: (SEL & VERUS_V23) ? pbuf_copy + ((SEL & VERUS_V23AT) ? 8 : 4) * (PI >= 0 ? (uint64_t)PI : (selector & 3)) : pbuf_copy + (selector & 3);
 		pbsf = (SEL & 8192) ? xpbsf : (SEL & VERUS_V23) ? pbuf + 1 : (SEL & 2048) ? pbuf_copy + ((selector & 3) ^ 1) : pbuf - selector_fudge;   /* 2.3: verus_v23_rows */
 		/* SEL bit 9 (512), "preload": every case starts by reading *prand, *prandex, *pbuf and *pbsf (before
 		 * any store of the round), so they are loaded here, BEFORE the unpredictable case jump. After a
@@ -1512,7 +1542,7 @@ FORCE_INLINE void verus_round_port2_2(__m128i &acc, const uint64_t i, __m128i *r
 			} else {
 				temp1 = VPRE_S;
 				temp2 = VPRE_B;
-				if (EKEYS) AES2K(temp1, temp2, 0) else { AES2(temp1, temp2, 0); }
+				if (EKEYS && TPTR && EXTK) AES2K0(temp1, temp2, kpx) else if (EKEYS) AES2K(temp1, temp2, 0) else { AES2(temp1, temp2, 0); }   /* TPTR: rc[0] = *prand, loaded by the caller */
 			}
 			MIX2_EMU(temp1, temp2);
 
@@ -2202,10 +2232,12 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 	 * selector & 3 and read the row words at fixed places of rr, which the compiler keeps in registers (rr is only
 	 * read at fixed places). The 0x14 / 0x18 chains exist once per round count, as in the threaded dispatch (bit
 	 * 4096), and read the row words from memory (pcb). Every body ends with its own copy of the next jump. */
-	constexpr int TS = (SEL | 4096) & ~(8192 | 16384 | 32768 | 2097152 | VERUS_R18);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
-	/* SEL bit 25 (33554432) here: the round end in a fixed order (verus_rr_tail). Its reciprocal 0x18 meaning is never
-	 * used by these forms. */
-	constexpr bool TL = (SEL & VERUS_R18) != 0;
+	/* SEL bit 25 (33554432) here: the round end in a fixed order (verus_rr_tail); bit 26 (67108864) with it: the round
+	 * constant in one register, set by the round end (the rounds then take it as with bit 29). Their reciprocal 0x18
+	 * meanings are never used by these forms. */
+	constexpr bool TL = (SEL & VERUS_R18) != 0, RCT = (SEL & VERUS_R18T) != 0, TPF = (SEL & VERUS_R18S) != 0;
+	static_assert(!(RCT || TPF) || TL, "rows in registers: bits 26 and 27 need bit 25");
+	constexpr int TS = ((SEL | 4096) & ~(8192 | 16384 | 32768 | 2097152 | VERUS_R18 | VERUS_R18T | VERUS_R18S)) | (RCT ? VERUS_V23RC : 0);   /* the rounds as the threaded dispatch runs them: selector from here, case fixed */
 	/* SEL bit 15 (32768) here: case 0x18's remainder one chain step later (DREM, verus_g18_chain); bit 21 (2097152) with
 	 * it: that chain's dividends from integer loads (DGPR). Their meanings elsewhere (the early divide, the early
 	 * *prandex load) are never used by these forms. */
@@ -2249,16 +2281,18 @@ static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t k
 		&&verus_rr_0_0, &&verus_rr_0_1, &&verus_rr_0_2, &&verus_rr_0_3, &&verus_rr_1_0, &&verus_rr_1_1, &&verus_rr_1_2, &&verus_rr_1_3, &&verus_rr_2_0, &&verus_rr_2_1, &&verus_rr_2_2, &&verus_rr_2_3, &&verus_rr_3_0, &&verus_rr_3_1, &&verus_rr_3_2, &&verus_rr_3_3, &&verus_rr_4_0, &&verus_rr_4_1, &&verus_rr_4_2, &&verus_rr_4_3, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c53, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_c54, &&verus_rr_7_0, &&verus_rr_7_1, &&verus_rr_7_2, &&verus_rr_7_3,
 		&&verus_rr_0_0, &&verus_rr_0_1, &&verus_rr_0_2, &&verus_rr_0_3, &&verus_rr_1_0, &&verus_rr_1_1, &&verus_rr_1_2, &&verus_rr_1_3, &&verus_rr_2_0, &&verus_rr_2_1, &&verus_rr_2_2, &&verus_rr_2_3, &&verus_rr_3_0, &&verus_rr_3_1, &&verus_rr_3_2, &&verus_rr_3_3, &&verus_rr_4_0, &&verus_rr_4_1, &&verus_rr_4_2, &&verus_rr_4_3, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c61, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_c62, &&verus_rr_7_0, &&verus_rr_7_1, &&verus_rr_7_2, &&verus_rr_7_3 };
 	uint64_t i = 0, selv;
-#define VERUS_RR_TAIL(inc) { const void *tgt_; verus_rr_tail<inc>(acc, rs, tab, selv, kx, ky, tgt_, i); goto *tgt_; }
+	__m128i rcv = vreinterpretq_s64_u64((uint64x2_t){ 1, ~0ULL });   /* RCT: round 0's constant */
+	uint64_t tp = 0, tq = 0, tr = 0;   /* TPF: the key positions and the row offset from the round end */
+#define VERUS_RR_TAIL(inc) { const void *tgt_; verus_rr_tail<inc, RCT, TPF>(acc, rs, tab, selv, kx, ky, tgt_, i, rcv, tp, tq, tr); goto *tgt_; }
 #define VERUS_RR_NEXT { if (TL) VERUS_RR_TAIL(false) \
 	selv = (uint64_t)_mm_cvtsi128_si64_emu(acc); \
 	if (PK) { kx = _mm_load_si128_emu(rs + ((selv >> 5) & keyMask)); ky = _mm_load_si128_emu(rs + ((selv >> 32) & keyMask)); } \
 	goto *tab[verus_rr_index(selv)]; }
 #define VERUS_RR_AFTER { if (TL) { if (i == 31) goto verus_rr_done; VERUS_RR_TAIL(true) } if (++i == 32) goto verus_rr_done; VERUS_RR_NEXT }
-#define VERUS_RR_B(c, p) verus_rr_##c##_##p: verus_round_port2_2<(PK ? TS : (TS & ~512)), c, p, PK, EK, SA>(acc, i, rs, rr, keyMask, fr, fre, gp, gpx, selv, \
-	nullptr, nullptr, nullptr, nullptr, __m128i{}, false, verus_ediv{ 0, 0 }, kx, ky); VERUS_RR_AFTER
-#define VERUS_RR_C(t) verus_rr_c##t: verus_round_port2_2<TS, t, -1, PK, EK, SA, DR, DG>(acc, i, rs, pcb, keyMask, fr, fre, gp, gpx, selv, \
-	nullptr, nullptr, nullptr, nullptr, __m128i{}, false, verus_ediv{ 0, 0 }, kx, ky); VERUS_RR_AFTER
+#define VERUS_RR_B(c, p) verus_rr_##c##_##p: verus_round_port2_2<(PK ? TS : (TS & ~512)), c, p, PK, EK, SA, false, false, TPF>(acc, i, rs, rr, keyMask, fr, fre, gp, gpx, selv, \
+	nullptr, nullptr, nullptr, nullptr, rcv, false, verus_ediv{ 0, 0 }, kx, ky, tp, tq, tr); VERUS_RR_AFTER
+#define VERUS_RR_C(t) verus_rr_c##t: verus_round_port2_2<TS, t, -1, PK, EK, SA, DR, DG, TPF>(acc, i, rs, pcb, keyMask, fr, fre, gp, gpx, selv, \
+	nullptr, nullptr, nullptr, nullptr, rcv, false, verus_ediv{ 0, 0 }, kx, ky, tp, tq, tr); VERUS_RR_AFTER
 	VERUS_RR_NEXT
 	VERUS_RR_B(0, 0) VERUS_RR_B(0, 1) VERUS_RR_B(0, 2) VERUS_RR_B(0, 3)
 	VERUS_RR_B(1, 0) VERUS_RR_B(1, 1) VERUS_RR_B(1, 2) VERUS_RR_B(1, 3)
@@ -2739,6 +2773,13 @@ template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigne
 /* three lanes without the two-arm divide (SEL bit 2 off: 2465 / 417, testing aid) */
 template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
+#if VERUS_GROUP(7)
+/* piece 7 (verus_clhash_part7.cpp): tuned for the Cortex-A55 like piece 6 (VERUS_RRT55); its own piece for memory */
+/* VERUS_SEL1=118404808 (with the b8 restore): 51295944 (the round end in a fixed order, A55 schedule) + the round constant in one register, set by the round end (SEL bit 26) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=252622536 (with the b8 restore): 118404808 + the key positions and the chains' row offset from the round end, case 0x10's first key from the preload (SEL bit 27) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_R18S | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(6)
 /* piece 6 (verus_clhash_part6.cpp): every function here is tuned for the Cortex-A55 (VERUS_RRT55) */

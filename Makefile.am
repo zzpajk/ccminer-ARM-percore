@@ -24,7 +24,7 @@ ccminer_SOURCES	= elist.h miner.h compat.h \
 			  equi/equi-stratum.cpp verus/verusscan.cpp  \
 			  verus/haraka_portable.c verus/haraka.c \
 			  verus/verus_clhash_part1.cpp verus/verus_clhash_part2.cpp verus/verus_clhash_part3.cpp \
-			  verus/verus_clhash_part4.cpp verus/verus_clhash_part5.cpp verus/verus_clhash_part6.cpp verus/verus_clhash_portable.cpp
+			  verus/verus_clhash_part4.cpp verus/verus_clhash_part5.cpp verus/verus_clhash_part6.cpp verus/verus_clhash_part7.cpp verus/verus_clhash_portable.cpp
 
 
 

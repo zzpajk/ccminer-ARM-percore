@@ -31,6 +31,10 @@
  *   p*    a 32-round clhash-like proxy (key loads and stores at indices from the accumulator, the row, the 2.3
  *         chain): p alone, p_q / p_x / p_x4 with two positions of a second key restored per round (plan step 6: restore
  *         the previous nonce's key during this nonce's clhash, two keys used in turn)
+ *         p_r0 / p_rs / p_rsl: the same rounds with the row address from the selector (as the miner), the row's two
+ *         step words by LDP Q after the key loads (the compiled clhash), split before the key loads, split in place
+ *   hm_*  the miner's Haraka512 (haraka512_keyed, the pruned form, once per hash): cc = clang 21's code; by hand with
+ *         the 8-zip mix: pq / q / split key loads, l(ate) = just before use, e(arly) = a round ahead; nonee = no key loads
  * Memory: the A53's L1 set depends on physical address bit 12 (keyplace.md), so a run whose pages fall badly measures
  * L1 refills instead (job 0228: ~14 per restore). The buffers are pages picked by their physical frame
  * (/proc/self/pagemap, root): each 8 KB array gets one page of each colour, the 4 KB ones are spread over both.
@@ -64,8 +68,8 @@ AL_DECL(s_pdd) AL_DECL(c_n0) AL_DECL(c_q) AL_DECL(c_pq) AL_DECL(c_d) AL_DECL(c_s
 AL_DECL(k_split) AL_DECL(k_gpr) AL_DECL(k_d) AL_DECL(r_q) AL_DECL(r_q16) AL_DECL(r_qo) AL_DECL(r_x) AL_DECL(r_x4)
 AL_DECL(r_cb4) AL_DECL(r_cb16) AL_DECL(r_m16) AL_DECL(r_m8) AL_DECL(r_cm16) AL_DECL(r_m16i) AL_DECL(h) AL_DECL(h_q)
 AL_DECL(h_x) AL_DECL(h_x345) AL_DECL(h_x45) AL_DECL(h_x4) AL_DECL(h_x4345) AL_DECL(h_x445) AL_DECL(p) AL_DECL(p_q)
-AL_DECL(p_x) AL_DECL(p_x4) AL_DECL(hm_cc) AL_DECL(hm_pql) AL_DECL(hm_pqe) AL_DECL(hm_qe) AL_DECL(hm_splite) AL_DECL(hm_splitl)
-AL_DECL(hm_nonee)
+AL_DECL(p_x) AL_DECL(p_x4) AL_DECL(p_r0) AL_DECL(p_rs) AL_DECL(p_rsl) AL_DECL(hm_cc) AL_DECL(hm_pql) AL_DECL(hm_pqe)
+AL_DECL(hm_qe) AL_DECL(hm_splite) AL_DECL(hm_splitl) AL_DECL(hm_nonee)
 
 __asm__(
 ".text\n"
@@ -251,6 +255,91 @@ __asm__(
 "pmull2 v3.1q, v3.2d, v4.2d\n"
 "eor v1.16b, v1.16b, v3.16b\n"
 "str x20, [x26, x13]\n"
+".endm\n"
+".macro PR_R0 o\n"
+"fmov x9, d1\n"
+"and x10, x9, #0x1ff0\n"
+"and x11, x25, x9, lsr #28\n"
+"ubfiz x12, x9, #6, #2\n"
+"add x12, x0, x12\n"
+"ldr q2, [x2, x10]\n"
+"ldr q3, [x2, x11]\n"
+"ldp q5, q4, [x12, #32]\n"
+"eor v2.16b, v2.16b, v1.16b\n"
+"pmull2 v6.1q, v2.2d, v3.2d\n"
+"eor v3.16b, v3.16b, v6.16b\n"
+"str q3, [x2, x10]\n"
+"str q2, [x2, x11]\n"
+"eor v2.16b, v2.16b, v5.16b\n"
+"eor v5.16b, v3.16b, v2.16b\n"
+"dup v3.2d, v5.d[0]\n"
+"pmull2 v3.1q, v5.2d, v3.2d\n"
+"eor v2.16b, v7.16b, v3.16b\n"
+"eor v3.16b, v2.16b, v4.16b\n"
+"eor v1.16b, v1.16b, v2.16b\n"
+"dup v4.2d, v3.d[0]\n"
+"pmull2 v3.1q, v3.2d, v4.2d\n"
+"eor v1.16b, v1.16b, v3.16b\n"
+".endm\n"
+".macro PR_RS o\n"
+"fmov x9, d1\n"
+"and x10, x9, #0x1ff0\n"
+"and x11, x25, x9, lsr #28\n"
+"ubfiz x12, x9, #6, #2\n"
+"add x12, x0, x12\n"
+"ldr d5, [x12, #32]\n"
+"ldr x13, [x12, #40]\n"
+"ldr d4, [x12, #48]\n"
+"ldr x14, [x12, #56]\n"
+"ldr q2, [x2, x10]\n"
+"ldr q3, [x2, x11]\n"
+"eor v2.16b, v2.16b, v1.16b\n"
+"pmull2 v6.1q, v2.2d, v3.2d\n"
+"eor v3.16b, v3.16b, v6.16b\n"
+"str q3, [x2, x10]\n"
+"str q2, [x2, x11]\n"
+"ins v5.d[1], x13\n"
+"eor v2.16b, v2.16b, v5.16b\n"
+"eor v5.16b, v3.16b, v2.16b\n"
+"dup v3.2d, v5.d[0]\n"
+"pmull2 v3.1q, v5.2d, v3.2d\n"
+"eor v2.16b, v7.16b, v3.16b\n"
+"ins v4.d[1], x14\n"
+"eor v3.16b, v2.16b, v4.16b\n"
+"eor v1.16b, v1.16b, v2.16b\n"
+"dup v4.2d, v3.d[0]\n"
+"pmull2 v3.1q, v3.2d, v4.2d\n"
+"eor v1.16b, v1.16b, v3.16b\n"
+".endm\n"
+".macro PR_RSL o\n"
+"fmov x9, d1\n"
+"and x10, x9, #0x1ff0\n"
+"and x11, x25, x9, lsr #28\n"
+"ubfiz x12, x9, #6, #2\n"
+"add x12, x0, x12\n"
+"ldr q2, [x2, x10]\n"
+"ldr q3, [x2, x11]\n"
+"ldr d5, [x12, #32]\n"
+"ldr x13, [x12, #40]\n"
+"ldr d4, [x12, #48]\n"
+"ldr x14, [x12, #56]\n"
+"eor v2.16b, v2.16b, v1.16b\n"
+"pmull2 v6.1q, v2.2d, v3.2d\n"
+"eor v3.16b, v3.16b, v6.16b\n"
+"str q3, [x2, x10]\n"
+"str q2, [x2, x11]\n"
+"ins v5.d[1], x13\n"
+"eor v2.16b, v2.16b, v5.16b\n"
+"eor v5.16b, v3.16b, v2.16b\n"
+"dup v3.2d, v5.d[0]\n"
+"pmull2 v3.1q, v5.2d, v3.2d\n"
+"eor v2.16b, v7.16b, v3.16b\n"
+"ins v4.d[1], x14\n"
+"eor v3.16b, v2.16b, v4.16b\n"
+"eor v1.16b, v1.16b, v2.16b\n"
+"dup v4.2d, v3.d[0]\n"
+"pmull2 v3.1q, v3.2d, v4.2d\n"
+"eor v1.16b, v1.16b, v3.16b\n"
 ".endm\n"
 /* empty */
 "AL_HEAD empty, 24\n"
@@ -6966,6 +7055,33 @@ __asm__(
 ".endr\n"
 "AL_LOOP\n"
 "AL_TAIL p_x4\n"
+/* p_r0 */
+"AL_HEAD p_r0, 24\n"
+".p2align 6\n"
+"1:\n"
+".irp o, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248\n"
+"PR_R0 \\o\n"
+".endr\n"
+"AL_LOOP\n"
+"AL_TAIL p_r0\n"
+/* p_rs */
+"AL_HEAD p_rs, 24\n"
+".p2align 6\n"
+"1:\n"
+".irp o, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248\n"
+"PR_RS \\o\n"
+".endr\n"
+"AL_LOOP\n"
+"AL_TAIL p_rs\n"
+/* p_rsl */
+"AL_HEAD p_rsl, 24\n"
+".p2align 6\n"
+"1:\n"
+".irp o, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248\n"
+"PR_RSL \\o\n"
+".endr\n"
+"AL_LOOP\n"
+"AL_TAIL p_rsl\n"
 /* hm_cc */
 "AL_HEAD hm_cc, 24\n"
 "add x10, x0, #3072\n"
@@ -8169,6 +8285,9 @@ __asm__(
 ".purgem PR_Q\n"
 ".purgem PR_X\n"
 ".purgem PR_X4\n"
+".purgem PR_R0\n"
+".purgem PR_RS\n"
+".purgem PR_RSL\n"
 );
 
 typedef uint64_t (*alf)(const struct ctx *, uint64_t);
@@ -8224,6 +8343,9 @@ static const struct var V[] = {
 	{ al_p_q, "p_q", 6, 1, 2, 40000 },
 	{ al_p_x, "p_x", 6, 1, 2, 40000 },
 	{ al_p_x4, "p_x4", 6, 1, 2, 40000 },
+	{ al_p_r0, "p_r0", 6, 1, 0, 40000 },
+	{ al_p_rs, "p_rs", 6, 1, 0, 40000 },
+	{ al_p_rsl, "p_rsl", 6, 1, 0, 40000 },
 	{ al_hm_cc, "hm_cc", 7, 1, 0, 200000 },
 	{ al_hm_pql, "hm_pql", 7, 1, 0, 200000 },
 	{ al_hm_pqe, "hm_pqe", 7, 1, 0, 200000 },
@@ -8402,6 +8524,10 @@ int main(int argc, char **argv)
 			cpu, F5[b5], g5, PH(g5), g5 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)", L1W(F5[b5]));
 		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round, best form %s): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
 			cpu, F6[b6], g6, PH(g6), ml[vi(F6[b6])], ml[vi("p")], g6 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
+		/* (e) the 2.3 row's two step words split (LDR D + LDR X + INS) in a clhash-like round, against LDP Q */
+		const double pr0 = C("p_r0"), prb = C("p_rs") < C("p_rsl") ? C("p_rs") : C("p_rsl");
+		printf("a53load cpu%d ROW SPLIT (32 rounds, the row address from the selector): LDP Q after the key loads %.1f, split before the key loads %.1f, split where the LDP Q was %.1f; best saves %.1f cycles per hash (%.2f%% of the phone): %s\n",
+			cpu, pr0, C("p_rs"), C("p_rsl"), pr0 - prb, PH(pr0 - prb), pr0 - prb >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
 		/* (f) the miner's Haraka512 (haraka512_keyed, once per hash): compiled, and hand-written with the 8-zip mix */
 		const double hcc = C("hm_cc");
 		printf("a53load cpu%d HARAKA512 (the miner's, per hash): compiled %.1f; hand-written with the zip mix: LDP Q keys late %.1f, early %.1f, LDR Q early %.1f, split early %.1f, split late %.1f, no key loads %.1f cycles\n",

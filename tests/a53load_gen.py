@@ -426,6 +426,35 @@ def proxy_slots():
         "eor v1.16b, v1.16b, v2.16b", "dup v4.2d, v3.d[0]", "pmull2 v3.1q, v3.2d, v4.2d", "eor v1.16b, v1.16b, v3.16b"]]
 
 
+def proxy_row(kind):
+    """proxy_slots() with the row's address taken from the selector as the miner does (x12 = buf + 64 * (selector & 3)):
+    r0 = the row's two step words by LDP Q where the compiled clhash loads them (after the round's key loads);
+    rs = both split (LDR D + LDR X) right after the row address, before the key loads, with each INS just before
+    its word's first use; rsl = split where the LDP Q was, INS just before use"""
+    sl = [x for s in proxy_slots() for x in s]
+    i = sl.index("ldp q5, q4, [x0, #896]")
+    head = sl[:3] + ["ubfiz x12, x9, #6, #2", "add x12, x0, x12"]
+    rest = sl[3:i] + sl[i + 1:]
+    sp = ["ldr d5, [x12, #32]", "ldr x13, [x12, #40]", "ldr d4, [x12, #48]", "ldr x14, [x12, #56]"]
+
+    def ins_at_use(seq):
+        out = []
+        for x in seq:
+            if x == "eor v2.16b, v2.16b, v5.16b":
+                out.append("ins v5.d[1], x13")
+            if x == "eor v3.16b, v2.16b, v4.16b":
+                out.append("ins v4.d[1], x14")
+            out.append(x)
+        return out
+    if kind == 'r0':
+        j = rest.index("eor v2.16b, v2.16b, v1.16b")
+        return head + rest[:j] + ["ldp q5, q4, [x12, #32]"] + rest[j:]
+    if kind == 'rs':
+        return head + sp + ins_at_use(rest)
+    j = rest.index("eor v2.16b, v2.16b, v1.16b")
+    return head + ins_at_use(rest[:j] + sp + rest[j:])
+
+
 def proxy_restore(kind):       # two positions of the other key per round (journal offset \o), into keyb (x1)
     if kind == 'x4':            # byte-offset journal (jo): 64-bit integer loads and stores only, x26 = keyb + 8, x27 = pristine + 8
         return ["ldp w12, w13, [x6, #\\o]", "ldr x16, [x3, x12]", "ldr x17, [x27, x12]", "ldr x19, [x3, x13]",
@@ -624,6 +653,9 @@ add("p", 6, 1, 40000, [f".irp o, {OFFS}", "PR_N \\o", ".endr"])
 add("p_q", 6, 1, 40000, [f".irp o, {OFFS}", "PR_Q \\o", ".endr"], restore=2)
 add("p_x", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X \\o", ".endr"], restore=2)
 add("p_x4", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X4 \\o", ".endr"], restore=2, joff=32)
+for k in ('r0', 'rs', 'rsl'):
+    macros.append((f"PR_{k.upper()}", proxy_row(k)))
+    add(f"p_{k}", 6, 1, 40000, [f".irp o, {OFFS}", f"PR_{k.upper()} \\o", ".endr"])
 HM = ["add x10, x0, #3072", "add x11, x0, #2048", "add x12, x2, #1600"]
 add("hm_cc", 7, 1, 200000, haraka_cc(), init=HM)
 for ld, wh in (('pq', 'late'), ('pq', 'early'), ('q', 'early'), ('split', 'early'), ('split', 'late'), ('none', 'early')):
@@ -667,6 +699,10 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  *   p*    a 32-round clhash-like proxy (key loads and stores at indices from the accumulator, the row, the 2.3
  *         chain): p alone, p_q / p_x / p_x4 with two positions of a second key restored per round (plan step 6: restore
  *         the previous nonce's key during this nonce's clhash, two keys used in turn)
+ *         p_r0 / p_rs / p_rsl: the same rounds with the row address from the selector (as the miner), the row's two
+ *         step words by LDP Q after the key loads (the compiled clhash), split before the key loads, split in place
+ *   hm_*  the miner's Haraka512 (haraka512_keyed, the pruned form, once per hash): cc = clang 21's code; by hand with
+ *         the 8-zip mix: pq / q / split key loads, l(ate) = just before use, e(arly) = a round ahead; nonee = no key loads
  * Memory: the A53's L1 set depends on physical address bit 12 (keyplace.md), so a run whose pages fall badly measures
  * L1 refills instead (job 0228: ~14 per restore). The buffers are pages picked by their physical frame
  * (/proc/self/pagemap, root): each 8 KB array gets one page of each colour, the 4 KB ones are spread over both.
@@ -914,6 +950,10 @@ int main(int argc, char **argv)
 			cpu, F5[b5], g5, PH(g5), g5 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)", L1W(F5[b5]));
 		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round, best form %s): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
 			cpu, F6[b6], g6, PH(g6), ml[vi(F6[b6])], ml[vi("p")], g6 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
+		/* (e) the 2.3 row's two step words split (LDR D + LDR X + INS) in a clhash-like round, against LDP Q */
+		const double pr0 = C("p_r0"), prb = C("p_rs") < C("p_rsl") ? C("p_rs") : C("p_rsl");
+		printf("a53load cpu%d ROW SPLIT (32 rounds, the row address from the selector): LDP Q after the key loads %.1f, split before the key loads %.1f, split where the LDP Q was %.1f; best saves %.1f cycles per hash (%.2f%% of the phone): %s\n",
+			cpu, pr0, C("p_rs"), C("p_rsl"), pr0 - prb, PH(pr0 - prb), pr0 - prb >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
 		/* (f) the miner's Haraka512 (haraka512_keyed, once per hash): compiled, and hand-written with the 8-zip mix */
 		const double hcc = C("hm_cc");
 		printf("a53load cpu%d HARAKA512 (the miner's, per hash): compiled %.1f; hand-written with the zip mix: LDP Q keys late %.1f, early %.1f, LDR Q early %.1f, split early %.1f, split late %.1f, no key loads %.1f cycles\n",

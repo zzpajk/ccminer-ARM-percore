@@ -1097,10 +1097,11 @@ FORCE_INLINE verus_ediv verus_ediv0c(uint64_t selv, const __m128i *rs, const __m
  * divisor is never -1 or 0 (case 0x18: bits 3 and 4 set, bit 2 clear). A function of its own: its labels would otherwise
  * be compiled (and only then dropped) in every instantiation of the round code, ~+200 MB per piece with clang 21.
  * Entered at round R (R + 1 rounds); key word of round r: prand[R - r]; returns with f_ok = the last round's onekey. */
-template<int SEL, int R, bool G>
+template<int SEL, int R, bool G, bool FK>
 FORCE_INLINE void verus_g18_chain(__m128i &acc, __m128i &f_ok, const __m128i *prand, const uint64_t selector,
-		const __m128i preB, const __m128i preS, const __m128i *pbuf, const __m128i *pbsf)
+		const __m128i preB, const __m128i preS, const __m128i *pbuf, const __m128i *pbsf, const __m128i kx)
 {
+	(void)kx;   /* FK (SEL bit 6): the first round's key word, *prand, loaded by the caller (VERUS_FKEY) */
 	static_assert((SEL & VERUS_V23) && !(SEL & (2 | 8388608 | VERUS_R18 | VERUS_R18T | VERUS_V23AT)), "DREM: the plain 2.3 divide arm only");
 	const __m128i *const f_end = prand + R;
 	uint64_t g_d = 0; int64_t g_q = 0; uint32_t g_m = 0;
@@ -1116,7 +1117,7 @@ FORCE_INLINE void verus_g18_chain(__m128i &acc, __m128i &f_ok, const __m128i *pr
 #define VERUS_G18_MSUB (g_m ^= (uint32_t)g_d - (uint32_t)g_q * (uint32_t)VERUS_G18_DIV)
 #define VERUS_G18(r, n) \
 	c##r: { \
-		__m128i onekey = _mm_load_si128_emu(f_end - (r)); \
+		__m128i onekey = (FK && (r) == R) ? kx : _mm_load_si128_emu(f_end - (r)); \
 		const uint64_t klo_ = G ? *(volatile const uint64_t *)(const void *)(f_end - (r)) : 0; (void)klo_; \
 		if (VERUS_ABL_INNER(selector, r)) { \
 			onekey = _mm_xor_si128_emu(onekey, ((r) & 1 ? VERUS_G18_B : VERUS_G18_S)); \
@@ -1715,13 +1716,18 @@ if (SEL & 2) {
 					f_rm = ((SEL & VERUS_R18) || (bits_ & (bits_ - 1))) ? UINT64_MAX / f_rb : 0; \
 				} \
 				__asm__ volatile(""); \
-				if constexpr (DREM) { verus_g18_chain<SEL, r, DGPR>(acc, f_ok, prand, selector, preB, preS, pbuf, pbsf); goto verus_f18_tail; } \
+				if constexpr (DREM) { verus_g18_chain<SEL, r, DGPR, ((SEL & 64) && EXTK && FIXC >= 0)>(acc, f_ok, prand, selector, preB, preS, pbuf, pbsf, kpx); goto verus_f18_tail; } \
 				goto verus_f18_##r;
 				VERUS_S18(7) VERUS_S18(6) VERUS_S18(5) VERUS_S18(4) VERUS_S18(3) VERUS_S18(2) VERUS_S18(1) VERUS_S18(0)
 #undef VERUS_S18
 			}
+/* SEL bit 6 (64) with rows in registers and bit 12 (VERUS_SEL1=964296 = 964232 + bit 6; S8 max-effort pass, 2026-12-26):
+ * a chain body (FIXC = case | rounds << 3) takes its first round's key word, *prand, from kpx, which the previous body
+ * loaded in front of the jump, instead of loading it again at its top (bit 6's other meaning, the generic fold path, is
+ * never used by these forms) */
+#define VERUS_FKEY(r) (((SEL & 64) && EXTK && FIXC >= 0 && (r) == (FIXC >> 3)) ? kpx : _mm_load_si128_emu(f_end - (r)))
 #define VERUS_F14(r) verus_f14_##r: { \
-			__m128i onekey = _mm_load_si128_emu(f_end - (r)); \
+			__m128i onekey = VERUS_FKEY(r); \
 			const __m128i *rc = f_end - (r) + 1; __m128i tmp; \
 			if (SEL & 1) { \
 				const uint64_t bit = VERUS_ABL_INNER(selector, r) ? 1 : 0; \
@@ -1777,7 +1783,7 @@ if (SEL & 2) {
 			}
 			break;
 #define VERUS_F18(r) verus_f18_##r: { \
-			__m128i onekey = _mm_load_si128_emu(f_end - (r)); \
+			__m128i onekey = VERUS_FKEY(r); \
 			if (SEL & 2) { \
 				const uint64_t bit = VERUS_ABL_INNER(selector, r) ? 1 : 0; \
 				const __m128i td = _mm_load_si128_emu((r) & 1 ? pbuf : pbsf); \
@@ -1814,6 +1820,7 @@ if (SEL & 2) {
 			} }
 			VERUS_F18(7) VERUS_F18(6) VERUS_F18(5) VERUS_F18(4) VERUS_F18(3) VERUS_F18(2) VERUS_F18(1) VERUS_F18(0)
 #undef VERUS_F18
+#undef VERUS_FKEY
 			verus_f18_tail: __attribute__((unused));   /* DREM chains (verus_g18_chain) end here */
 			{ const __m128i vy_last = _mm_xor_si128_emu(VPRE_Y, acc);   /* prand == prandex: prandex is stored first, the prand store wins (as in the reference) */
 			  VST_PX(f_ok);
@@ -2674,6 +2681,8 @@ template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(0)
+/* VERUS_SEL1=964296 (with the b8 restore): 964232 + the chains' first key word from the preload in front of the jump (SEL bit 6 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=792200 / 923272: rows in registers with all three of the audit's additions (chain preload, the keys loaded
  * in front of the jump, the constant key mask); 923272 = the same with the b8 restore (the same clhash) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

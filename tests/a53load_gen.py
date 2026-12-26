@@ -87,6 +87,11 @@ def stream_unit(kind):
             a(p + 1, f"st1 {{v{8 + k}.d}}[1], [x{XR[k]}]")
         elif kind == 'sx':      # 64-bit integer store
             a(p, f"str x{XR[k]}, [x0, #{256 + o}]")
+        elif kind == 'ldl':     # a 128-bit value loaded as LDR D, then LD1 of the high lane (x8..x15 = addresses)
+            a(p, f"ldr d{8 + k}, [x0, #{o}]")
+            a(p + 1, f"ld1 {{v{8 + k}.d}}[1], [x{XR[k]}]")
+        elif kind == 'pdd' and k % 2 == 0:   # two 64-bit vector loads in one
+            a(p, f"ldp d{8 + k}, d{9 + k}, [x0, #{o}]")
     for k in range(8):          # the inserts go after the next group's first load, as in ncnn's listing
         p = 3 * k
         if kind == 'split':
@@ -433,12 +438,155 @@ def proxy_restore(kind):       # two positions of the other key per round (journ
             "stp x19, x20, [x15]"]
 
 
+CHK = [   # clang 21.1.8's haraka512_keyed for the phone (x0 = out, x1 = in, x2 = rc), without its ret
+    'ld1 { v1.2d, v2.2d, v3.2d, v4.2d }, [x1]', 'movi v0.2d, #0', 'ldp q5, q6, [x2]',
+    'ldr w9, [x1, #0x34]', 'aese v1.16b, v0.16b', 'aesmc v1.16b, v1.16b', 'aese v2.16b, v0.16b',
+    'aesmc v2.16b, v2.16b', 'aese v3.16b, v0.16b', 'aesmc v3.16b, v3.16b', 'aese v4.16b, v0.16b',
+    'aesmc v4.16b, v4.16b', 'aese v1.16b, v5.16b', 'aesmc v1.16b, v1.16b', 'ldp q5, q7, [x2, #0x40]',
+    'eor v5.16b, v1.16b, v5.16b', 'aese v2.16b, v6.16b', 'aesmc v2.16b, v2.16b', 'ldp q6, q16, [x2, #0x20]',
+    'eor v7.16b, v2.16b, v7.16b', 'aese v3.16b, v6.16b', 'aesmc v3.16b, v3.16b', 'ldp q6, q17, [x2, #0x60]',
+    'eor v6.16b, v3.16b, v6.16b', 'aese v4.16b, v16.16b', 'aesmc v4.16b, v4.16b', 'uzp2 v16.4s, v5.4s, v6.4s',
+    'eor v17.16b, v4.16b, v17.16b', 'trn2 v4.4s, v6.4s, v5.4s', 'zip1 v1.4s, v6.4s, v5.4s',
+    'zip2 v2.4s, v5.4s, v6.4s', 'uzp2 v3.4s, v16.4s, v5.4s', 'mov v4.s[2], v17.s[1]', 'mov v1.s[2], v17.s[0]',
+    'mov v2.s[2], v7.s[2]', 'mov v3.s[2], v7.s[3]', 'mov v4.s[3], v7.s[1]', 'mov v1.s[3], v7.s[0]',
+    'ldp q5, q7, [x2, #0xa0]', 'mov v3.s[3], v17.s[3]', 'mov v2.s[3], v17.s[2]', 'aese v4.16b, v0.16b',
+    'aesmc v4.16b, v4.16b', 'aese v1.16b, v0.16b', 'aesmc v1.16b, v1.16b', 'aese v3.16b, v0.16b',
+    'aesmc v3.16b, v3.16b', 'aese v2.16b, v0.16b', 'aesmc v2.16b, v2.16b', 'aese v4.16b, v5.16b',
+    'aesmc v4.16b, v4.16b', 'ldp q6, q5, [x2, #0x80]', 'aese v2.16b, v7.16b', 'aesmc v2.16b, v2.16b',
+    'aese v3.16b, v6.16b', 'aesmc v3.16b, v3.16b', 'ldp q6, q17, [x2, #0xe0]', 'aese v1.16b, v5.16b',
+    'aesmc v1.16b, v1.16b', 'eor v6.16b, v4.16b, v6.16b', 'ldp q16, q4, [x2, #0xc0]', 'eor v7.16b, v2.16b, v17.16b',
+    'eor v16.16b, v3.16b, v16.16b', 'eor v17.16b, v1.16b, v4.16b', 'uzp2 v5.4s, v16.4s, v6.4s',
+    'trn2 v3.4s, v6.4s, v16.4s', 'zip2 v2.4s, v16.4s, v6.4s', 'zip1 v1.4s, v6.4s, v16.4s',
+    'uzp2 v4.4s, v5.4s, v16.4s', 'mov v3.s[2], v7.s[1]', 'mov v2.s[2], v17.s[2]', 'mov v1.s[2], v7.s[0]',
+    'mov v4.s[2], v17.s[3]', 'mov v3.s[3], v17.s[1]', 'mov v2.s[3], v7.s[2]', 'mov v1.s[3], v17.s[0]',
+    'mov v4.s[3], v7.s[3]', 'aese v3.16b, v0.16b', 'aesmc v3.16b, v3.16b', 'ldp q5, q7, [x2, #0x120]',
+    'aese v2.16b, v0.16b', 'aesmc v2.16b, v2.16b', 'aese v4.16b, v0.16b', 'aesmc v4.16b, v4.16b',
+    'aese v3.16b, v5.16b', 'aesmc v3.16b, v3.16b', 'ldp q6, q5, [x2, #0x100]', 'aese v1.16b, v0.16b',
+    'aesmc v1.16b, v1.16b', 'aese v2.16b, v7.16b', 'aesmc v2.16b, v2.16b', 'aese v4.16b, v6.16b',
+    'aesmc v4.16b, v4.16b', 'ldp q6, q17, [x2, #0x160]', 'aese v1.16b, v5.16b', 'aesmc v1.16b, v1.16b',
+    'eor v6.16b, v3.16b, v6.16b', 'ldp q16, q3, [x2, #0x140]', 'eor v7.16b, v2.16b, v17.16b',
+    'eor v4.16b, v4.16b, v16.16b', 'eor v16.16b, v1.16b, v3.16b', 'uzp2 v5.4s, v4.4s, v6.4s',
+    'trn2 v2.4s, v6.4s, v4.4s', 'zip2 v3.4s, v4.4s, v6.4s', 'uzp2 v1.4s, v5.4s, v4.4s', 'mov v2.s[2], v7.s[1]',
+    'mov v3.s[2], v16.s[2]', 'zip1 v4.4s, v6.4s, v4.4s', 'mov v1.s[2], v16.s[3]', 'mov v2.s[3], v16.s[1]',
+    'mov v3.s[3], v7.s[2]', 'mov v4.s[2], v7.s[0]', 'mov v1.s[3], v7.s[3]', 'aese v2.16b, v0.16b',
+    'aesmc v2.16b, v2.16b', 'ldp q5, q7, [x2, #0x1a0]', 'aese v3.16b, v0.16b', 'aesmc v3.16b, v3.16b',
+    'aese v1.16b, v0.16b', 'aesmc v1.16b, v1.16b', 'aese v2.16b, v5.16b', 'aesmc v2.16b, v2.16b',
+    'ldp q6, q5, [x2, #0x180]', 'aese v3.16b, v7.16b', 'aesmc v3.16b, v3.16b', 'mov v4.s[3], v16.s[0]',
+    'aese v1.16b, v6.16b', 'aesmc v1.16b, v1.16b', 'ldp q6, q7, [x2, #0x1e0]', 'aese v4.16b, v0.16b',
+    'aesmc v4.16b, v4.16b', 'eor v2.16b, v2.16b, v6.16b', 'ldp q16, q6, [x2, #0x1c0]', 'eor v3.16b, v3.16b, v7.16b',
+    'eor v1.16b, v1.16b, v16.16b', 'aese v4.16b, v5.16b', 'aesmc v4.16b, v4.16b', 'trn2 v1.4s, v2.4s, v1.4s',
+    'eor v2.16b, v4.16b, v6.16b', 'mov v1.s[2], v3.s[1]', 'mov v1.s[3], v2.s[1]', 'aese v1.16b, v0.16b',
+    'ldr q0, [x2, #0x220]', 'aesmc v1.16b, v1.16b', 'aese v1.16b, v0.16b', 'ldr q0, [x2, #0x260]',
+    'aesmc v1.16b, v1.16b', 'eor v0.16b, v1.16b, v0.16b', 'mov w8, v0.s[2]', 'eor w8, w8, w9', 'str w8, [x0, #0x1c]',
+]
+
+
+def haraka_cc():
+    """the compiled haraka512_keyed on the harness's free registers: x10 = out, x11 = in, x12 = rc"""
+    out = []
+    for x in CHK:
+        for a, b in (("x0", "x10"), ("x1", "x11"), ("x2", "x12")):
+            x = re.sub(r"\b" + a + r"\b", b, x)
+        out.append(x)
+    return out
+
+
+HG = [13, 14, 15, 16, 17, 19, 20, 21]     # integer registers for the high halves of split key loads
+
+
+def haraka_m(load, where):
+    """the same pruned Haraka512 (out word 7 only, as haraka512_keyed computes it) written by hand with the 8-zip mix:
+    v0 = 0, v1..v4 = the state, v5..v8 = mix temporaries, round keys in v16..v23 (even rounds) / v24..v31 (odd).
+    load: 'pq' LDP Q, 'q' LDR Q, 'split' LDR D + LDR X + INS, 'none' no key loads (the floor);
+    where: 'late' = each key just before its first use, 'early' = round r + 1's keys spread through round r"""
+    keys = [list(range(8 * r, 8 * r + 8)) for r in range(4)] + [[34, 38]]
+
+    def reg(r, j):
+        return (16 if r % 2 == 0 else 24) + j
+
+    def loads(r, js):
+        """load instructions for keys js of round r: a list of (instruction, delay) with delay = slots to wait"""
+        o = []
+        if load == 'none':
+            return o
+        if load == 'pq' and r < 4:
+            for j in js[::2]:
+                o.append([f"ldp q{reg(r, j)}, q{reg(r, j + 1)}, [x12, #{16 * keys[r][j]}]"])
+        elif load in ('pq', 'q'):
+            for j in js:
+                o.append([f"ldr q{reg(r, j)}, [x12, #{16 * keys[r][j]}]"])
+        else:
+            for j in js:
+                o.append([f"ldr d{reg(r, j)}, [x12, #{16 * keys[r][j]}]", f"ldr x{HG[j]}, [x12, #{16 * keys[r][j] + 8}]",
+                          None, f"ins v{reg(r, j)}.d[1], x{HG[j]}"])
+        return o
+
+    def rnd(r):
+        if r == 4:
+            return [["aese v3.16b, v0.16b", "aesmc v3.16b, v3.16b"], [f"aese v3.16b, v{reg(4, 0)}.16b", "aesmc v3.16b, v3.16b"],
+                    [f"eor v3.16b, v3.16b, v{reg(4, 1)}.16b"]]
+        sl = [[f"aese v{1 + b}.16b, v0.16b", f"aesmc v{1 + b}.16b, v{1 + b}.16b"] for b in range(4)]
+        sl += [[f"aese v{1 + b}.16b, v{reg(r, b)}.16b", f"aesmc v{1 + b}.16b, v{1 + b}.16b"] for b in range(4)]
+        sl += [[f"eor v{1 + b}.16b, v{1 + b}.16b, v{reg(r, 4 + b)}.16b"] for b in range(4)]
+        if r < 3:
+            sl += [[x] for x in MIX4R]
+        else:
+            sl += [["zip1 v7.4s, v3.4s, v4.4s"], ["zip1 v5.4s, v1.4s, v2.4s"], ["zip2 v3.4s, v7.4s, v5.4s"]]
+        return sl
+
+    def place(slots, groups, positions):
+        """groups[i] (a list with None = wait one slot) starting before slot positions[i]"""
+        ins = {}
+        for g, p0 in zip(groups, positions):
+            p = p0
+            for x in g:
+                if x is None:
+                    p += 1
+                    continue
+                ins.setdefault(p, []).append(x)
+                if load == 'split':
+                    p += 1
+        return merge(slots, ins)
+    out = ["ld1 {v1.2d, v2.2d, v3.2d, v4.2d}, [x11]", "movi v0.2d, #0", "ldr w9, [x11, #52]"]
+    if where == 'early':
+        pre = loads(0, list(range(8)))
+        out = [x for g in pre for x in g if x is not None] + out if load != 'split' else \
+            [g[0] for g in pre] + [g[1] for g in pre] + out + [g[3] for g in pre]
+    for r in range(5):
+        sl = rnd(r)
+        if where == 'late':
+            if r < 4:
+                gs = loads(r, [0, 1]) + loads(r, [2, 3]) + loads(r, [4, 5]) + loads(r, [6, 7])
+                pos = {'pq': [4, 6, 8, 10], 'q': [4, 5, 6, 7, 8, 9, 10, 11], 'split': [0, 1, 2, 3, 4, 5, 6, 7]}.get(load, [])
+                if r == 3 and load == 'split':      # the last round has three slots: its two keys load in the last mix
+                    gs, pos = gs + loads(4, [0, 1]), pos + [len(sl) - 6, len(sl) - 5]
+            else:
+                gs = loads(4, [0, 1]) if load != 'split' else []
+                pos = [1, 2]
+            out += place(sl, gs, pos[:len(gs)])
+        else:
+            if r < 4:
+                gs = loads(r + 1, list(range(8)) if r < 3 else [0, 1])
+                n = len(sl)
+                pos = [i * (n - 4) // max(1, len(gs)) for i in range(len(gs))]
+                out += place(sl, gs, pos)
+            else:
+                out += [x for s in sl for x in s]
+    return out + ["mov w8, v3.s[2]", "eor w8, w8, w9", "str w8, [x10, #28]"]
+
+
+MIX4R = ["zip1 v5.4s, v1.4s, v2.4s", "zip2 v6.4s, v1.4s, v2.4s", "zip1 v7.4s, v3.4s, v4.4s", "zip2 v8.4s, v3.4s, v4.4s",
+         "zip2 v1.4s, v6.4s, v8.4s", "zip1 v2.4s, v7.4s, v5.4s", "zip2 v3.4s, v7.4s, v5.4s", "zip1 v4.4s, v6.4s, v8.4s"]
+
+
 add("empty", 0, 1, 4000000, [])
 for k in ['n0', 'q', 'pq', 'd', 'x', 'px', 'split', 'gpr', 'sq', 'spx']:
     add("s_" + k, 1, 1, 500000, stream_unit(k), rept=4)
 for k in ['sd', 'sdp', 'sx']:
     add("s_" + k, 1, 1, 500000, stream_unit(k), rept=4)
 add("s_sst", 1, 1, 500000, stream_unit('sst'), rept=4, init=[f"add x{XR[k]}, x0, #{256 + 16 * k + 8}" for k in range(8)])
+add("s_ldl", 1, 1, 500000, stream_unit('ldl'), rept=4, init=[f"add x{XR[k]}, x0, #{16 * k + 8}" for k in range(8)])
+add("s_pdd", 1, 1, 500000, stream_unit('pdd'), rept=4)
 for k in ['n0', 'q', 'pq', 'd', 'split', 'gpr']:
     add("c_" + k, 2, 2, 500000, chain_unit((8, 9), (10, 11), k) + chain_unit((10, 11), (8, 9), k), rept=2)
 for k in ['q', 'split', 'gpr', 'd']:
@@ -476,6 +624,10 @@ add("p", 6, 1, 40000, [f".irp o, {OFFS}", "PR_N \\o", ".endr"])
 add("p_q", 6, 1, 40000, [f".irp o, {OFFS}", "PR_Q \\o", ".endr"], restore=2)
 add("p_x", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X \\o", ".endr"], restore=2)
 add("p_x4", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X4 \\o", ".endr"], restore=2, joff=32)
+HM = ["add x10, x0, #3072", "add x11, x0, #2048", "add x12, x2, #1600"]
+add("hm_cc", 7, 1, 200000, haraka_cc(), init=HM)
+for ld, wh in (('pq', 'late'), ('pq', 'early'), ('q', 'early'), ('split', 'early'), ('split', 'late'), ('none', 'early')):
+    add(f"hm_{ld}{wh[0]}", 7, 1, 200000, haraka_m(ld, wh), init=HM)
 
 
 def c(line):
@@ -493,7 +645,8 @@ HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, an
  *   s_*   stream: 8 chains of AESE+AESMC / EOR / PMULL2 (32 NEON instructions, issue-bound), plus 8 loads or stores of
  *         one form, one per three slots, into registers nothing reads: n0 none, q LDR Q, pq LDP Q (4 x 2), d LDR D,
  *         x LDR X, px LDP X, split LDR D + LDR X + INS (ncnn's form), gpr LDP X + FMOV D + INS, sq STR Q, spx STP X,
- *         sd STR D, sdp STP D (4 x 2), sst a 128-bit value stored as STR D + ST1 of the high lane, sx STR X
+ *         sd STR D, sdp STP D (4 x 2), sst a 128-bit value stored as STR D + ST1 of the high lane, sx STR X,
+ *         ldl a 128-bit value loaded as LDR D + LD1 of the high lane, pdd LDP D (4 x 2)
  *   c_*   chain: the 2.3 step's latency-bound chain (two dependent PMULL2s, 10 NEON instructions), whose two row
  *         operands come from loads issued one unit earlier (like the row LDP Q at the round head): same forms
  *   k_*   key load on the chain: FMOV X <- acc, AND, load key[index], EOR, PMULL2, EOR; q, split, gpr, d (d is 64 bits
@@ -664,6 +817,18 @@ int main(int argc, char **argv)
 	}
 	memcpy(key, pri, 8192);
 	printf("a53load: restore checks passed (%d variants)\n", NV);
+	/* check: the hand-written Haraka512 forms give the compiled one's output word (all but the one without key loads) */
+	{
+		volatile uint32_t *hw = (volatile uint32_t *)(buf + 3072 + 28); uint32_t ref = 0; int nh = 0;
+		for (int v = 0; v < NV; v++) {
+			if (V[v].fam != 7 || !strcmp(V[v].name, "hm_nonee")) continue;
+			*hw = 0; V[v].f(&c, 1);
+			if (!strcmp(V[v].name, "hm_cc")) ref = *hw;
+			else if (*hw != ref) { printf("a53load: %s gives Haraka512 word %08x, the compiled code %08x\n", V[v].name, *hw, ref); return 1; }
+			nh++;
+		}
+		printf("a53load: Haraka512 checks passed (%d forms, word %08x)\n", nh, ref);
+	}
 	for (int a = 1; a < argc || a == 1; a++) {
 		const int cpu = argc > 1 ? atoi(argv[a]) : -1;
 		if (cpu >= 0) { cpu_set_t m; CPU_ZERO(&m); CPU_SET(cpu, &m); if (sched_setaffinity(0, sizeof(m), &m)) { printf("cpu%d: cannot pin (%s)\n", cpu, strerror(errno)); continue; } }
@@ -683,8 +848,8 @@ int main(int argc, char **argv)
 			}
 		/* per pass of the loop; the empty loop's own pass is subtracted, then divided by the units per pass */
 		double e = 0, ei = 0; for (int r = 0; r < ROUNDS; r++) { e += cyc[0][r] / ROUNDS; ei += ins[0][r] / ROUNDS; }
-		static const char *const FAM[] = { "loop", "stream", "chain", "keyload", "restore", "haraka", "proxy" };
-		static const char *const UNIT[] = { "pass", "unit", "unit", "round", "restore", "block", "32 rounds" };
+		static const char *const FAM[] = { "loop", "stream", "chain", "keyload", "restore", "haraka", "proxy", "harakam" };
+		static const char *const UNIT[] = { "pass", "unit", "unit", "round", "restore", "block", "32 rounds", "hash" };
 		for (int v = 0; v < NV; v++) {
 			const double u = V[v].units, sub = v ? e : 0, subi = v ? ei : 0;
 			mc[v] = mi[v] = ml[v] = 0; lo[v] = 1e30; hi[v] = 0;
@@ -720,6 +885,8 @@ int main(int argc, char **argv)
 			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 11.5 cycles)" : "under 11.5 cycles");
 		printf("a53load cpu%d STORES in the NEON stream, cycles each: STR Q %.2f, STR D %.2f, STP D %.2f per register, split (STR D + ST1 lane) %.2f, STR X %.2f, STP X %.2f\n",
 			cpu, (C("s_sq") - s0) / 8, (C("s_sd") - s0) / 8, (C("s_sdp") - s0) / 8, (C("s_sst") - s0) / 8, (C("s_sx") - s0) / 8, (C("s_spx") - s0) / 8);
+		printf("a53load cpu%d LOADS, other 128-bit forms in the NEON stream, cycles each: LDR D + LD1 lane %.2f, LDP D %.2f per register (LDR Q %.2f, split %.2f)\n",
+			cpu, (C("s_ldl") - s0) / 8, (C("s_pdd") - s0) / 8, (C("s_q") - s0) / 8, (C("s_split") - s0) / 8);
 		const double gst = (C("s_sq") - C("s_sst")) / 8;
 		printf("a53load cpu%d KEY STORES (the clhash's 64 per hash) as STR D + ST1 lane: saves %.2f cycles each in the stream, ~%.0f cycles per hash (%.2f%% of the phone): %s\n",
 			cpu, gst, 64 * gst, PH(64 * gst), 64 * gst >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
@@ -747,6 +914,15 @@ int main(int argc, char **argv)
 			cpu, F5[b5], g5, PH(g5), g5 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)", L1W(F5[b5]));
 		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round, best form %s): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
 			cpu, F6[b6], g6, PH(g6), ml[vi(F6[b6])], ml[vi("p")], g6 >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)");
+		/* (f) the miner's Haraka512 (haraka512_keyed, once per hash): compiled, and hand-written with the 8-zip mix */
+		const double hcc = C("hm_cc");
+		printf("a53load cpu%d HARAKA512 (the miner's, per hash): compiled %.1f; hand-written with the zip mix: LDP Q keys late %.1f, early %.1f, LDR Q early %.1f, split early %.1f, split late %.1f, no key loads %.1f cycles\n",
+			cpu, hcc, C("hm_pql"), C("hm_pqe"), C("hm_qe"), C("hm_splite"), C("hm_splitl"), C("hm_nonee"));
+		const char *const HF[] = { "hm_pql", "hm_pqe", "hm_qe", "hm_splite", "hm_splitl" };
+		int hb = 0; for (int k = 1; k < 5; k++) if (C(HF[k]) < C(HF[hb])) hb = k;
+		const double gh = hcc - C(HF[hb]), gsk = C("hm_pqe") - C("hm_splite");
+		printf("a53load cpu%d HARAKA512 best hand-written form %s saves %.1f cycles per hash against the compiled one (%.2f%% of the phone): %s; split keys alone (early LDP Q -> early split) %+.1f, all key loads cost %.1f\n",
+			cpu, HF[hb], gh, PH(gh), gh >= BAR ? "KEEP (at least 11.5 cycles)" : "DROP (under 11.5 cycles)", gsk, C("hm_pqe") - C("hm_nonee"));
 		if (argc <= 1) break;
 	}
 	return 0;

@@ -18,6 +18,7 @@
 #   -b BRANCH      build another branch (default: main; "variants" = the test branch)
 #   --side=NAME:COMMIT[+PATCH]  (testing) also build that commit, optionally patched from tools/patches/, as ccminer-NAME
 #                              (COMMIT+prebuilt: copy that commit's prebuilt/ccminer-NAME instead of building)
+#   --layout       (testing) print how LTO laid out the hot hash functions of the new binary (always with --side)
 # Nothing is started, no pool or wallet is configured.
 set -u
 REPO=https://github.com/zzpajk/ccminer-ARM-percore.git
@@ -34,6 +35,7 @@ while [ $# -gt 0 ]; do case "$1" in
 	--pgo23-sel=*) PGO23=1; PGOSEL="${1#--pgo23-sel=}"; case "$PGOSEL" in ''|*[!0-9]*) echo "bad --pgo23-sel"; exit 2;; esac; shift;;   # also ccminer-verus-pgo23sel, big core trained with VERUS_SEL=N                     # then tools/verus-pgo23.sh: ccminer-verus-control23 + ccminer-verus-pgo23 (IR PGO, trained here)
 	--side=*) SIDES="${SIDES:-} ${1#--side=}"; shift;;   # also build NAME:COMMIT[+PATCH...] as ccminer-NAME (tools/verus-sidebuild.sh)
 	--test-dir) DIR="$HOME/ccminer-test"; shift;;  # build in ~/ccminer-test and leave ~/ccminer (a miner set up by hand) alone
+	--layout) LAYOUT=1; shift;;                    # print how LTO laid out the hot hash functions (tools/verus-syminfo.sh)
 	-b) BRANCH="$2"; shift 2;;
 	*) echo "unknown option: $1"; exit 2;;
 esac; done
@@ -123,11 +125,11 @@ if [ $RC = 0 ]; then
 	echo "Start: $DIR/start-ccminer.sh   Stop: $DIR/stop-ccminer.sh   Watch: screen -r ccminer (detach: Ctrl-A D)"
 	echo "Tip: with root, su -c 'echo 0-7 > /dev/cpuset/foreground/cpus' lets Termux use all 8 CPUs in the background."
 	if [ "${PGO23:-0}" = 1 ]; then echo; bash "$DIR/tools/verus-pgo23.sh" 4 0 90 ${PGOSEL:-} || exit 1; fi
-	if [ -n "${SIDES:-}" ]; then
+	if [ -n "${SIDES:-}" ] || [ "${LAYOUT:-0}" = 1 ]; then
 		echo; echo "Layout of the hot functions in the binaries already here:"
 		for b in "$DIR/ccminer-verus" "$DIR"/ccminer-verus-control23; do [ -x "$b" ] && bash "$DIR/tools/verus-syminfo.sh" "$b"; done
-		echo; bash "$DIR/tools/verus-sidebuild.sh" "$DIR" $SIDES || exit 1
 	fi
+	if [ -n "${SIDES:-}" ]; then echo; bash "$DIR/tools/verus-sidebuild.sh" "$DIR" $SIDES || exit 1; fi
 else
 	[ -x "$DIR/ccminer-verus.old" ] && echo "Build failed; the previous binary is still at $DIR/ccminer-verus.old"
 	exit $RC

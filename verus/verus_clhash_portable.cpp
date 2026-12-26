@@ -1051,10 +1051,11 @@ FORCE_INLINE uint64_t verus_rr_index(uint64_t selector)
 /* SEL bit 22 with bits 25-27 ("RX", S8 max-effort pass 2026-12-26): the case-table index in one instruction. The round
  * end above builds sel[4:0] | sel[63:61] << 5 with LSR then BFXIL; AND with a rotated register gives
  * sel[63:61] | sel[4:0] << 3 in one step (m = 255), and the table is stored in that order (tabx). In the a53fuse test
- * with the miner's own bodies (job 0270) that saved 0.36 cycles per round on the S8's A53. The constant is set in the
- * asm, in the selector move's shadow: as an input, clang sets it before the selector move of every round (it has no
- * register to keep it in across the bodies). Bit 22's meaning in the rounds (the FMOV remainder, a 2026-11-30 test)
- * is never used by these forms. */
+ * with the miner's own bodies it saved 0.36 cycles per round in one build and cost 0.34 in the next (code placement);
+ * in the miner on the S8's A53 it cost 7 cycles per hash (0 of 4 runs better), so it is CI only. The constant is set
+ * in the asm, in the selector move's shadow: as an input, clang sets it before the selector move of every round (it
+ * has no register to keep it in across the bodies). Bit 22's meaning in the rounds (the FMOV remainder, a 2026-11-30
+ * test) is never used by these forms. */
 template<bool INC, bool RC, bool TP, bool RX = false>
 FORCE_INLINE void verus_rr_tail(const __m128i &acc, const __m128i *rs, const void *const *tab, uint64_t &selv,
 		__m128i &kx, __m128i &ky, const void *&tgt, uint64_t &i, __m128i &rcv, uint64_t &p, uint64_t &q, uint64_t &r)
@@ -2810,8 +2811,10 @@ template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=252622536 (with the b8 restore): 118404808 + the key positions and the chains' row offset from the round end, case 0x10's first key from the preload (SEL bit 27) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_R18S | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* lost in the miner (S8 A53, +7 cycles/hash, 0 of 4 runs better): CI only since 2026-12-26 */
 /* VERUS_SEL1=256816840 (with the b8 restore): 252622536 + the case-table index in one instruction (SEL bit 22) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_R18 | VERUS_R18T | VERUS_R18S | 4194304 | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 #endif
 #if VERUS_GROUP(6)
 /* piece 6 (verus_clhash_part6.cpp): every function here is tuned for the Cortex-A55 (VERUS_RRT55) */

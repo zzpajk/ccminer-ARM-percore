@@ -71,38 +71,86 @@ static inline void verus_fixkey_pristine_b4(const uint16_t * __restrict fixrand,
 	}
 }
 
-/* SEL bit 17 (131072) with bit 18 and without lean / goto / j32, "b16" (S8 plan step 3, 2026-12-26): the same restore
- * with eight rounds per step, sixteen key loads, then sixteen stores. On the A53 a 128-bit load holds issue two
- * cycles and the loads of a step wait less on the index loads in front of them: tests/a53restore.c (s8-e22501 0226)
- * restores 64 positions in 288 cycles four rounds per step and in 258 eight per step. Not a clhash bit. */
-#if defined(__aarch64__)
-/* all sixteen loads before the first store: without it clang interleaves them through four registers (a rolling _b4).
- * Two statements because gcc allows 30 operands per asm: the first waits for all sixteen loads, the second for the first. */
-#define VERUS_B16_ORDER(v) do { \
-		__asm__("" : "+w"(v[0]), "+w"(v[1]), "+w"(v[2]), "+w"(v[3]), "+w"(v[4]), "+w"(v[5]), "+w"(v[6]), "+w"(v[7]) \
-			: "w"(v[8]), "w"(v[9]), "w"(v[10]), "w"(v[11]), "w"(v[12]), "w"(v[13]), "w"(v[14]), "w"(v[15])); \
-		__asm__("" : "+w"(v[8]), "+w"(v[9]), "+w"(v[10]), "+w"(v[11]), "+w"(v[12]), "+w"(v[13]), "+w"(v[14]), "+w"(v[15]) : "w"(v[0])); \
-	} while (0)
-#else
-#define VERUS_B16_ORDER(v) ((void)0)
-#endif
+/* SEL bit 17 (131072) with bit 18 and without lean / goto / j32, "b16" (S8 plan steps 3, 2026-12-26): the key restore
+ * sixteen positions per batch, hand-scheduled for the in-order Cortex-A53. Each batch loads the next batch's four journal
+ * words first, then sixteen LDR Q from the pristine copy, then sixteen STR Q into the key; after each store comes the
+ * unpacking (AND / UBFX / LSR) of the next batch's position into the register that store has just read, so the index
+ * arithmetic pairs with the stores. tests/a53load.c r_m16 (s8-e22501 0233): 245.9 cycles per restore against 279.9 for
+ * the compiled _b4 (the default), -34 cycles per hash. The first form was C with an empty asm that kept the sixteen
+ * loads in front of the stores: clang 21 kept it as a loop that unpacks all sixteen positions in one block before the
+ * loads (+27 instructions per hash), and it ran 10.8 cycles per hash slower than _b4 in the miner (0231); the micro-test
+ * with clang's own code agrees (+10.1). That C form is the fallback off AArch64. Not a clhash bit. */
 static inline void verus_fixkey_pristine_b16(const uint16_t * __restrict fixrand, const uint16_t * __restrict fixrandex,
 		__m128i * __restrict key, const __m128i * __restrict pristine)
 {
+#if defined(__aarch64__)
+	/* x0-x15: the batch's sixteen positions; x16, x17: fixrand words, x19, x20: fixrandex words (x18 is the platform
+	 * register on Android); q16-q31: the batch's key entries. Written out by the schedule of tests/a53load_gen.py's
+	 * restore_m(16), with these registers. */
+	__asm__ volatile(
+		"ldp x16, x17, [%[fa], #0]\n\tldp x19, x20, [%[fb], #0]\n\tand x0, x16, #0xffff\n\tubfx x1, x16, #16, #16\n\t"
+		"ubfx x2, x16, #32, #16\n\tlsr x3, x16, #48\n\tand x4, x17, #0xffff\n\tubfx x5, x17, #16, #16\n\t"
+		"ubfx x6, x17, #32, #16\n\tlsr x7, x17, #48\n\tand x8, x19, #0xffff\n\tubfx x9, x19, #16, #16\n\t"
+		"ubfx x10, x19, #32, #16\n\tlsr x11, x19, #48\n\tand x12, x20, #0xffff\n\tubfx x13, x20, #16, #16\n\t"
+		"ubfx x14, x20, #32, #16\n\tlsr x15, x20, #48\n\tldp x16, x17, [%[fa], #16]\n\tldp x19, x20, [%[fb], #16]\n\t"
+		"ldr q16, [%[p], x0, lsl #4]\n\tldr q17, [%[p], x1, lsl #4]\n\tldr q18, [%[p], x2, lsl #4]\n\tldr q19, [%[p], x3, lsl #4]\n\t"
+		"ldr q20, [%[p], x4, lsl #4]\n\tldr q21, [%[p], x5, lsl #4]\n\tldr q22, [%[p], x6, lsl #4]\n\tldr q23, [%[p], x7, lsl #4]\n\t"
+		"ldr q24, [%[p], x8, lsl #4]\n\tldr q25, [%[p], x9, lsl #4]\n\tldr q26, [%[p], x10, lsl #4]\n\tldr q27, [%[p], x11, lsl #4]\n\t"
+		"ldr q28, [%[p], x12, lsl #4]\n\tldr q29, [%[p], x13, lsl #4]\n\tldr q30, [%[p], x14, lsl #4]\n\tldr q31, [%[p], x15, lsl #4]\n\t"
+		"str q16, [%[k], x0, lsl #4]\n\tand x0, x16, #0xffff\n\tstr q17, [%[k], x1, lsl #4]\n\tubfx x1, x16, #16, #16\n\t"
+		"str q18, [%[k], x2, lsl #4]\n\tubfx x2, x16, #32, #16\n\tstr q19, [%[k], x3, lsl #4]\n\tlsr x3, x16, #48\n\t"
+		"str q20, [%[k], x4, lsl #4]\n\tand x4, x17, #0xffff\n\tstr q21, [%[k], x5, lsl #4]\n\tubfx x5, x17, #16, #16\n\t"
+		"str q22, [%[k], x6, lsl #4]\n\tubfx x6, x17, #32, #16\n\tstr q23, [%[k], x7, lsl #4]\n\tlsr x7, x17, #48\n\t"
+		"str q24, [%[k], x8, lsl #4]\n\tand x8, x19, #0xffff\n\tstr q25, [%[k], x9, lsl #4]\n\tubfx x9, x19, #16, #16\n\t"
+		"str q26, [%[k], x10, lsl #4]\n\tubfx x10, x19, #32, #16\n\tstr q27, [%[k], x11, lsl #4]\n\tlsr x11, x19, #48\n\t"
+		"str q28, [%[k], x12, lsl #4]\n\tand x12, x20, #0xffff\n\tstr q29, [%[k], x13, lsl #4]\n\tubfx x13, x20, #16, #16\n\t"
+		"str q30, [%[k], x14, lsl #4]\n\tubfx x14, x20, #32, #16\n\tstr q31, [%[k], x15, lsl #4]\n\tlsr x15, x20, #48\n\t"
+		"ldp x16, x17, [%[fa], #32]\n\tldp x19, x20, [%[fb], #32]\n\tldr q16, [%[p], x0, lsl #4]\n\tldr q17, [%[p], x1, lsl #4]\n\t"
+		"ldr q18, [%[p], x2, lsl #4]\n\tldr q19, [%[p], x3, lsl #4]\n\tldr q20, [%[p], x4, lsl #4]\n\tldr q21, [%[p], x5, lsl #4]\n\t"
+		"ldr q22, [%[p], x6, lsl #4]\n\tldr q23, [%[p], x7, lsl #4]\n\tldr q24, [%[p], x8, lsl #4]\n\tldr q25, [%[p], x9, lsl #4]\n\t"
+		"ldr q26, [%[p], x10, lsl #4]\n\tldr q27, [%[p], x11, lsl #4]\n\tldr q28, [%[p], x12, lsl #4]\n\tldr q29, [%[p], x13, lsl #4]\n\t"
+		"ldr q30, [%[p], x14, lsl #4]\n\tldr q31, [%[p], x15, lsl #4]\n\tstr q16, [%[k], x0, lsl #4]\n\tand x0, x16, #0xffff\n\t"
+		"str q17, [%[k], x1, lsl #4]\n\tubfx x1, x16, #16, #16\n\tstr q18, [%[k], x2, lsl #4]\n\tubfx x2, x16, #32, #16\n\t"
+		"str q19, [%[k], x3, lsl #4]\n\tlsr x3, x16, #48\n\tstr q20, [%[k], x4, lsl #4]\n\tand x4, x17, #0xffff\n\t"
+		"str q21, [%[k], x5, lsl #4]\n\tubfx x5, x17, #16, #16\n\tstr q22, [%[k], x6, lsl #4]\n\tubfx x6, x17, #32, #16\n\t"
+		"str q23, [%[k], x7, lsl #4]\n\tlsr x7, x17, #48\n\tstr q24, [%[k], x8, lsl #4]\n\tand x8, x19, #0xffff\n\t"
+		"str q25, [%[k], x9, lsl #4]\n\tubfx x9, x19, #16, #16\n\tstr q26, [%[k], x10, lsl #4]\n\tubfx x10, x19, #32, #16\n\t"
+		"str q27, [%[k], x11, lsl #4]\n\tlsr x11, x19, #48\n\tstr q28, [%[k], x12, lsl #4]\n\tand x12, x20, #0xffff\n\t"
+		"str q29, [%[k], x13, lsl #4]\n\tubfx x13, x20, #16, #16\n\tstr q30, [%[k], x14, lsl #4]\n\tubfx x14, x20, #32, #16\n\t"
+		"str q31, [%[k], x15, lsl #4]\n\tlsr x15, x20, #48\n\tldp x16, x17, [%[fa], #48]\n\tldp x19, x20, [%[fb], #48]\n\t"
+		"ldr q16, [%[p], x0, lsl #4]\n\tldr q17, [%[p], x1, lsl #4]\n\tldr q18, [%[p], x2, lsl #4]\n\tldr q19, [%[p], x3, lsl #4]\n\t"
+		"ldr q20, [%[p], x4, lsl #4]\n\tldr q21, [%[p], x5, lsl #4]\n\tldr q22, [%[p], x6, lsl #4]\n\tldr q23, [%[p], x7, lsl #4]\n\t"
+		"ldr q24, [%[p], x8, lsl #4]\n\tldr q25, [%[p], x9, lsl #4]\n\tldr q26, [%[p], x10, lsl #4]\n\tldr q27, [%[p], x11, lsl #4]\n\t"
+		"ldr q28, [%[p], x12, lsl #4]\n\tldr q29, [%[p], x13, lsl #4]\n\tldr q30, [%[p], x14, lsl #4]\n\tldr q31, [%[p], x15, lsl #4]\n\t"
+		"str q16, [%[k], x0, lsl #4]\n\tand x0, x16, #0xffff\n\tstr q17, [%[k], x1, lsl #4]\n\tubfx x1, x16, #16, #16\n\t"
+		"str q18, [%[k], x2, lsl #4]\n\tubfx x2, x16, #32, #16\n\tstr q19, [%[k], x3, lsl #4]\n\tlsr x3, x16, #48\n\t"
+		"str q20, [%[k], x4, lsl #4]\n\tand x4, x17, #0xffff\n\tstr q21, [%[k], x5, lsl #4]\n\tubfx x5, x17, #16, #16\n\t"
+		"str q22, [%[k], x6, lsl #4]\n\tubfx x6, x17, #32, #16\n\tstr q23, [%[k], x7, lsl #4]\n\tlsr x7, x17, #48\n\t"
+		"str q24, [%[k], x8, lsl #4]\n\tand x8, x19, #0xffff\n\tstr q25, [%[k], x9, lsl #4]\n\tubfx x9, x19, #16, #16\n\t"
+		"str q26, [%[k], x10, lsl #4]\n\tubfx x10, x19, #32, #16\n\tstr q27, [%[k], x11, lsl #4]\n\tlsr x11, x19, #48\n\t"
+		"str q28, [%[k], x12, lsl #4]\n\tand x12, x20, #0xffff\n\tstr q29, [%[k], x13, lsl #4]\n\tubfx x13, x20, #16, #16\n\t"
+		"str q30, [%[k], x14, lsl #4]\n\tubfx x14, x20, #32, #16\n\tstr q31, [%[k], x15, lsl #4]\n\tlsr x15, x20, #48\n\t"
+		"ldr q16, [%[p], x0, lsl #4]\n\tldr q17, [%[p], x1, lsl #4]\n\tldr q18, [%[p], x2, lsl #4]\n\tldr q19, [%[p], x3, lsl #4]\n\t"
+		"ldr q20, [%[p], x4, lsl #4]\n\tldr q21, [%[p], x5, lsl #4]\n\tldr q22, [%[p], x6, lsl #4]\n\tldr q23, [%[p], x7, lsl #4]\n\t"
+		"ldr q24, [%[p], x8, lsl #4]\n\tldr q25, [%[p], x9, lsl #4]\n\tldr q26, [%[p], x10, lsl #4]\n\tldr q27, [%[p], x11, lsl #4]\n\t"
+		"ldr q28, [%[p], x12, lsl #4]\n\tldr q29, [%[p], x13, lsl #4]\n\tldr q30, [%[p], x14, lsl #4]\n\tldr q31, [%[p], x15, lsl #4]\n\t"
+		"str q16, [%[k], x0, lsl #4]\n\tstr q17, [%[k], x1, lsl #4]\n\tstr q18, [%[k], x2, lsl #4]\n\tstr q19, [%[k], x3, lsl #4]\n\t"
+		"str q20, [%[k], x4, lsl #4]\n\tstr q21, [%[k], x5, lsl #4]\n\tstr q22, [%[k], x6, lsl #4]\n\tstr q23, [%[k], x7, lsl #4]\n\t"
+		"str q24, [%[k], x8, lsl #4]\n\tstr q25, [%[k], x9, lsl #4]\n\tstr q26, [%[k], x10, lsl #4]\n\tstr q27, [%[k], x11, lsl #4]\n\t"
+		"str q28, [%[k], x12, lsl #4]\n\tstr q29, [%[k], x13, lsl #4]\n\tstr q30, [%[k], x14, lsl #4]\n\tstr q31, [%[k], x15, lsl #4]\n\t"
+		:
+		: [fa] "r"(fixrand), [fb] "r"(fixrandex), [k] "r"(key), [p] "r"(pristine)
+		: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20",
+		  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory");
+#else
 	typedef uint64_t __attribute__((may_alias)) u64a;
 	const u64a *fa = (const u64a *)fixrand, *fb = (const u64a *)fixrandex;
-	for (int i = 0; i < 8; i += 2) {
-		uint64_t p[16];
-		for (int h = 0; h < 2; h++) {
-			const uint64_t a = fa[i + h], b = fb[i + h];
-			p[8 * h + 0] = a & 0xffff; p[8 * h + 1] = b & 0xffff; p[8 * h + 2] = (a >> 16) & 0xffff; p[8 * h + 3] = (b >> 16) & 0xffff;
-			p[8 * h + 4] = (a >> 32) & 0xffff; p[8 * h + 5] = (b >> 32) & 0xffff; p[8 * h + 6] = a >> 48; p[8 * h + 7] = b >> 48;
-		}
-		__m128i v[16];
-		for (int j = 0; j < 16; j++) v[j] = pristine[p[j]];
-		VERUS_B16_ORDER(v);
-		for (int j = 0; j < 16; j++) key[p[j]] = v[j];
+	for (int i = 0; i < 8; i++) {
+		const uint64_t a = fa[i], b = fb[i];
+		const uint64_t p[8] = { a & 0xffff, b & 0xffff, (a >> 16) & 0xffff, (b >> 16) & 0xffff, (a >> 32) & 0xffff, (b >> 32) & 0xffff, a >> 48, b >> 48 };
+		for (int j = 0; j < 8; j++) key[p[j]] = pristine[p[j]];
 	}
+#endif
 }
 
 static inline void verus_fixkey_pristine_sel_b4(const uint16_t * __restrict sj16, __m128i * __restrict key, const __m128i * __restrict pristine)
@@ -199,8 +247,9 @@ static inline void verus_fixkey_pristine_sel(const uint16_t * __restrict sj16, _
  * fewer instructions, 459904 +0.12 / +0.15%. perf record: _b4 and _j32 both take 7.9% of the cycles (~290 per hash),
  * so the restore waits on its 128 key loads and stores, not on the index arithmetic.
  * bit 18 (262144): batch, key restore four rounds per step (verus_fixkey_pristine_b4 / _sel_b4); not a clhash bit.
- * bit 17 (131072) with bit 18 and without lean / goto / j32: b16, the restore eight rounds per step
- * (verus_fixkey_pristine_b16); not a clhash bit there. VERUS_SEL1=394368 (the A53's 263296 + b16), testing aid.
+ * bit 17 (131072) with bit 18 and without lean / goto / j32: b16, the restore sixteen positions per batch,
+ * hand-scheduled for the A53 (verus_fixkey_pristine_b16); not a clhash bit there. VERUS_SEL1=394368 (the A53's 263296
+ * + b16), testing aid.
  * Three lanes (VERUS_X3=1 at run time, Mongoose M1/M2 with 3456 or 265600): verusclhash_port2_2_xN<3, 3200>.
  * bit 12 (4096): threaded dispatch, every case body ends with its own jump to the next case (computed goto,
  * bodies specialised per fold index; needs bit 1024; instantiated: 5248 7296; scan values 5504 7552).

@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Writes tests/a53load.c, the Cortex-A53 load / restore micro-test (S8 code plan step 2, 2026-12-26):
+
+    python3 tests/a53load_gen.py > tests/a53load.c
+
+The interleaved variants (a restore spread through a Haraka-like AES block) are easier to generate than to write as
+assembler macros, so the C file is generated. Read the header of tests/a53load.c for what each variant measures."""
+
+XR = [8, 9, 10, 11, 12, 13, 14, 15]
+PAIRS = [(8, 9), (10, 11), (12, 13), (14, 15), (16, 17), (19, 20), (21, 22), (23, 24)]
+DATA = [(16, 17), (19, 20), (21, 22), (23, 24)]
+MIX = ["zip1 v4.4s, v0.4s, v1.4s", "zip2 v0.4s, v0.4s, v1.4s", "zip1 v1.4s, v2.4s, v3.4s", "zip2 v2.4s, v2.4s, v3.4s",
+       "zip1 v3.4s, v0.4s, v2.4s", "zip2 v0.4s, v0.4s, v2.4s", "zip2 v2.4s, v1.4s, v4.4s", "zip1 v1.4s, v1.4s, v4.4s"]
+
+funcs = []      # name, family, units per loop pass, passes per measurement, restore target, journal field, init, body
+macros = []     # assembler macros used by bodies
+
+
+def add(name, fam, units, niter, body, restore=0, joff=24, init=(), rept=1):
+    funcs.append(dict(name=name, fam=fam, units=units * rept, niter=niter, body=body, restore=restore, joff=joff,
+                      init=list(init), rept=rept))
+
+
+def merge(slots, ins):
+    """slots (lists of instructions that stay together, e.g. a fused AESE/AESMC pair) with ins[i] placed before slot i"""
+    out = []
+    for i, s in enumerate(slots):
+        out += ins.get(i, [])
+        out += s
+    return out + ins.get(len(slots), [])
+
+
+def spread(slots, items, start=0):
+    """the slots, with items spread evenly after slots[start:] in order"""
+    out = [x for s in slots[:start] for x in s]
+    m, n, k = len(slots) - start, len(items), 0
+    for i in range(m):
+        out += slots[start + i]
+        t = (i + 1) * n // m
+        out += items[k:t]
+        k = t
+    return out
+
+
+# ---- (a) load cost: an issue-bound NEON stream, a latency-bound 2.3-like chain, a load on the chain itself ----
+def stream_slots():
+    s = [[f"aese v{16 + c}.16b, v0.16b", f"aesmc v{16 + c}.16b, v{16 + c}.16b"] for c in range(8)]
+    s += [[f"eor v{16 + c}.16b, v{16 + c}.16b, v1.16b"] for c in range(8)]
+    s += [[f"pmull2 v{16 + c}.1q, v{16 + c}.2d, v2.2d"] for c in range(8)]
+    return s
+
+
+def stream_unit(kind):
+    ins = {}
+
+    def a(i, s):
+        ins.setdefault(i, []).append(s)
+    for k in range(8):          # one load (or store) per three slots, into v8..v15 that nothing reads
+        p, o = 3 * k, 16 * k
+        if kind == 'q':
+            a(p, f"ldr q{8 + k}, [x0, #{o}]")
+        elif kind == 'pq' and k % 2 == 0:
+            a(p, f"ldp q{8 + k}, q{9 + k}, [x0, #{o}]")
+        elif kind == 'd':
+            a(p, f"ldr d{8 + k}, [x0, #{o}]")
+        elif kind == 'x':
+            a(p, f"ldr x{XR[k]}, [x0, #{o}]")
+        elif kind == 'px':
+            a(p, f"ldp x{PAIRS[k][0]}, x{PAIRS[k][1]}, [x0, #{o}]")
+        elif kind == 'split':   # ncnn's A53 form: 64-bit vector load, 64-bit integer load, insert
+            a(p, f"ldr d{8 + k}, [x0, #{o}]")
+            a(p + 1, f"ldr x{XR[k]}, [x0, #{o + 8}]")
+        elif kind == 'gpr':     # both halves through integer registers
+            a(p, f"ldp x{PAIRS[k][0]}, x{PAIRS[k][1]}, [x0, #{o}]")
+        elif kind == 'sq':
+            a(p, f"str q{8 + k}, [x0, #{256 + o}]")
+        elif kind == 'spx':
+            a(p, f"stp x{PAIRS[k][0]}, x{PAIRS[k][1]}, [x0, #{256 + o}]")
+    for k in range(8):          # the inserts go after the next group's first load, as in ncnn's listing
+        p = 3 * k
+        if kind == 'split':
+            a(p + 3, f"ins v{8 + k}.d[1], x{XR[k]}")
+        elif kind == 'gpr':
+            a(p + 2, f"fmov d{8 + k}, x{PAIRS[k][0]}")
+            a(p + 3, f"ins v{8 + k}.d[1], x{PAIRS[k][1]}")
+    return merge(stream_slots(), ins)
+
+
+def chain_unit(cons, ld, kind):
+    ops = [[f"eor v2.16b, v1.16b, v{cons[0]}.16b"], ["eor v5.16b, v2.16b, v27.16b"], ["dup v3.2d, v5.d[0]"],
+           ["pmull2 v3.1q, v5.2d, v3.2d"], ["eor v2.16b, v25.16b, v3.16b"], [f"eor v3.16b, v2.16b, v{cons[1]}.16b"],
+           ["eor v1.16b, v1.16b, v2.16b"], ["dup v4.2d, v3.d[0]"], ["pmull2 v3.1q, v3.2d, v4.2d"],
+           ["eor v1.16b, v1.16b, v3.16b"]]
+    p, q = ld
+    ins = {}
+
+    def a(i, s):
+        ins.setdefault(i, []).append(s)
+    if kind == 'q':
+        a(0, f"ldr q{p}, [x0, #32]"); a(0, f"ldr q{q}, [x0, #48]")
+    elif kind == 'pq':
+        a(0, f"ldp q{p}, q{q}, [x0, #32]")
+    elif kind == 'd':
+        a(0, f"ldr d{p}, [x0, #32]"); a(0, f"ldr d{q}, [x0, #48]")
+    elif kind == 'split':
+        a(0, f"ldr d{p}, [x0, #32]"); a(1, "ldr x12, [x0, #40]"); a(2, f"ldr d{q}, [x0, #48]")
+        a(3, "ldr x13, [x0, #56]"); a(5, f"ins v{p}.d[1], x12"); a(7, f"ins v{q}.d[1], x13")
+    elif kind == 'gpr':
+        a(0, "ldp x12, x13, [x0, #32]"); a(1, "ldp x14, x15, [x0, #48]"); a(4, f"fmov d{p}, x12")
+        a(5, f"ins v{p}.d[1], x13"); a(6, f"fmov d{q}, x14"); a(7, f"ins v{q}.d[1], x15")
+    return merge(ops, ins)
+
+
+def key_unit(kind):
+    ld = {'q': ["ldr q2, [x2, x10]"],
+          'split': ["ldr d2, [x2, x10]", "ldr x11, [x28, x10]", "ins v2.d[1], x11"],
+          'gpr': ["add x12, x2, x10", "ldp x11, x13, [x12]", "fmov d2, x11", "ins v2.d[1], x13"],
+          'd': ["ldr d2, [x2, x10]"]}[kind]
+    return ["fmov x9, d1", "and x10, x9, #0x1ff0"] + ld + \
+        ["eor v1.16b, v1.16b, v2.16b", "pmull2 v3.1q, v1.2d, v24.2d", "eor v1.16b, v1.16b, v3.16b"]
+
+
+# ---- (b) restores of 64 positions, (c) the same spread through a Haraka-like block or a 2.3-like round ----
+def restore_q(rk, rp):          # the miner's _b4 order: eight positions per batch, loads, then stores
+    out = []
+    for b in range(8):
+        o = 32 * b
+        out += [f"ldp w{8 + 2 * j}, w{9 + 2 * j}, [x6, #{o + 8 * j}]" for j in range(4)]
+        out += [f"ldr q{24 + j}, [{rp}, x{8 + j}, lsl #4]" for j in range(8)]
+        out += [f"str q{24 + j}, [{rk}, x{8 + j}, lsl #4]" for j in range(8)]
+    return out
+
+
+IDX16 = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24]
+
+
+def restore_q16(rk, rp):        # sixteen positions per batch (a53restore's b16, 258 cycles there)
+    out = []
+    for b in range(4):
+        out += [f"ldp w{IDX16[2 * j]}, w{IDX16[2 * j + 1]}, [x6, #{64 * b + 8 * j}]" for j in range(8)]
+        out += [f"ldr q{16 + j}, [{rp}, x{IDX16[j]}, lsl #4]" for j in range(16)]
+        out += [f"str q{16 + j}, [{rk}, x{IDX16[j]}, lsl #4]" for j in range(16)]
+    return out
+
+
+def restore_qo(rk, rp):         # batches of eight, the next batch's positions and loads before this batch's stores
+    sets = [(IDX16[:8], 16), (IDX16[8:], 24)]
+
+    def head(b):
+        r, v = sets[b % 2]
+        return [f"ldp w{r[2 * j]}, w{r[2 * j + 1]}, [x6, #{32 * b + 8 * j}]" for j in range(4)] + \
+            [f"ldr q{v + j}, [{rp}, x{r[j]}, lsl #4]" for j in range(8)]
+    out = head(0)
+    for b in range(8):
+        r, v = sets[b % 2]
+        out += head(b + 1) if b < 7 else []
+        out += [f"str q{v + j}, [{rk}, x{r[j]}, lsl #4]" for j in range(8)]
+    return out
+
+
+def journal(b, regs):        # the four positions of batch b
+    return [f"ldp w{regs[0]}, w{regs[1]}, [x6, #{16 * b}]", f"ldp w{regs[2]}, w{regs[3]}, [x6, #{16 * b + 8}]"]
+
+
+def restore_x(rk, rp):          # integer registers: address add, LDP X, address add, STP X; four positions per batch,
+    sets = [[8, 9, 10, 11], [25, 26, 27, 28]]   # the next batch's positions loaded one batch ahead
+    out = journal(0, sets[0])
+    for b in range(16):
+        r = sets[b % 2]
+        out += [f"add x{12 + j}, {rp}, x{r[j]}, lsl #4" for j in range(4)]
+        out += journal(b + 1, sets[(b + 1) % 2]) if b < 15 else []
+        out += [f"ldp x{DATA[j][0]}, x{DATA[j][1]}, [x{12 + j}]" for j in range(4)]
+        out += [f"add x{12 + j}, {rk}, x{r[j]}, lsl #4" for j in range(4)]
+        out += [f"stp x{DATA[j][0]}, x{DATA[j][1]}, [x{12 + j}]" for j in range(4)]
+    return out
+
+
+def restore_x4(rk, rk8, rp, rp8):   # integer, journal of byte offsets: two LDR X and two STR X per position, no adds
+    sets = [[8, 9, 10, 11], [1, 25, 29, 30]]
+    out = journal(0, sets[0])
+    for b in range(16):
+        r = sets[b % 2]
+        for j in range(4):
+            out += [f"ldr x{DATA[j][0]}, [{rp}, x{r[j]}]", f"ldr x{DATA[j][1]}, [{rp8}, x{r[j]}]"]
+        out += journal(b + 1, sets[(b + 1) % 2]) if b < 15 else []
+        for j in range(4):
+            out += [f"str x{DATA[j][0]}, [{rk}, x{r[j]}]", f"str x{DATA[j][1]}, [{rk8}, x{r[j]}]"]
+    return out
+
+
+def haraka_slots(hoist):
+    """Haraka512-like block: 5 rounds x 4 blocks x (AESE 0 + AESMC, AESE k + AESMC, EOR k'), the 8-zip mix, round keys
+    by LDP Q (x1 = buf + 1024). hoist = None: each round loads its keys; 4: round 4 also loads round 5's (v24..v31);
+    3: round 3 loads rounds 3-5 (v16..v31, v6, v7, v9..v14). Returns the slots and the first slot after the last key load."""
+    s = [["ldp q0, q1, [x1, #768]"], ["ldp q2, q3, [x1, #800]"]]
+    kr = {r: list(range(16, 24)) for r in range(5)}
+    first = {None: 99, 4: 3, 3: 2}[hoist]
+    if hoist == 4:
+        kr[4] = list(range(24, 32))
+    if hoist == 3:
+        kr[3] = list(range(24, 32))
+        kr[4] = [6, 7, 9, 10, 11, 12, 13, 14]
+    start = 0
+    for r in range(5):
+        rounds = [r] if r < first else (list(range(r, 5)) if r == first else [])
+        for rr in rounds:
+            s += [[f"ldp q{kr[rr][i]}, q{kr[rr][i + 1]}, [x1, #{128 * rr + 16 * i}]"] for i in range(0, 8, 2)]
+        if r == first:
+            start = len(s)
+        k = kr[r]
+        s += [[f"aese v{b}.16b, v8.16b", f"aesmc v{b}.16b, v{b}.16b"] for b in range(4)]
+        s += [[f"aese v{b}.16b, v{k[2 * b]}.16b", f"aesmc v{b}.16b, v{b}.16b"] for b in range(4)]
+        s += [[f"eor v{b}.16b, v{b}.16b, v{k[2 * b + 1]}.16b"] for b in range(4)]
+        s += [[x] for x in MIX]
+    s += [["ldp q12, q13, [x1, #768]"], ["ldp q14, q15, [x1, #800]"]]   # feed-forward input, loaded again
+    s += [[f"eor v{b}.16b, v{b}.16b, v{12 + b}.16b"] for b in range(4)]
+    s += [["zip2 v4.2d, v0.2d, v1.2d"], ["zip1 v5.2d, v2.2d, v3.2d"], ["stp q4, q5, [x1, #832]"]]
+    return s, start
+
+
+def proxy_slots():
+    """one clhash-like round: selector to the two key positions, two key loads, a PMULL, two key stores, the row
+    (LDP Q) and the 2.3 step's chain with its two dependent PMULLs"""
+    return [[x] for x in [
+        "fmov x9, d1", "and x10, x9, #0x1ff0", "and x11, x25, x9, lsr #28", "ldr q2, [x2, x10]", "ldr q3, [x2, x11]",
+        "ldp q5, q4, [x0, #896]", "eor v2.16b, v2.16b, v1.16b", "pmull2 v6.1q, v2.2d, v3.2d", "eor v3.16b, v3.16b, v6.16b",
+        "str q3, [x2, x10]", "str q2, [x2, x11]", "eor v2.16b, v2.16b, v5.16b", "eor v5.16b, v3.16b, v2.16b",
+        "dup v3.2d, v5.d[0]", "pmull2 v3.1q, v5.2d, v3.2d", "eor v2.16b, v7.16b, v3.16b", "eor v3.16b, v2.16b, v4.16b",
+        "eor v1.16b, v1.16b, v2.16b", "dup v4.2d, v3.d[0]", "pmull2 v3.1q, v3.2d, v4.2d", "eor v1.16b, v1.16b, v3.16b"]]
+
+
+def proxy_restore(kind):       # two positions of the other key per round (journal offset \o), into keyb (x1)
+    if kind == 'q':
+        return ["ldp w12, w13, [x6, #\\o]", "ldr q24, [x3, x12, lsl #4]", "ldr q25, [x3, x13, lsl #4]",
+                "str q24, [x1, x12, lsl #4]", "str q25, [x1, x13, lsl #4]"]
+    return ["ldp w12, w13, [x6, #\\o]", "add x14, x3, x12, lsl #4", "add x15, x3, x13, lsl #4", "ldp x16, x17, [x14]",
+            "ldp x19, x20, [x15]", "add x14, x1, x12, lsl #4", "add x15, x1, x13, lsl #4", "stp x16, x17, [x14]",
+            "stp x19, x20, [x15]"]
+
+
+add("empty", 0, 1, 4000000, [])
+for k in ['n0', 'q', 'pq', 'd', 'x', 'px', 'split', 'gpr', 'sq', 'spx']:
+    add("s_" + k, 1, 1, 500000, stream_unit(k), rept=4)
+for k in ['n0', 'q', 'pq', 'd', 'split', 'gpr']:
+    add("c_" + k, 2, 2, 500000, chain_unit((8, 9), (10, 11), k) + chain_unit((10, 11), (8, 9), k), rept=2)
+for k in ['q', 'split', 'gpr', 'd']:
+    add("k_" + k, 3, 1, 1000000, key_unit(k), rept=4)
+add("r_q", 4, 1, 200000, restore_q("x2", "x3"), restore=1)
+add("r_q16", 4, 1, 200000, restore_q16("x2", "x3"), restore=1)
+add("r_qo", 4, 1, 200000, restore_qo("x2", "x3"), restore=1)
+add("r_x", 4, 1, 200000, restore_x("x2", "x3"), restore=1)
+add("r_x4", 4, 1, 200000, restore_x4("x2", "x28", "x3", "x27"), restore=1, joff=32)
+HI = ["add x1, x0, #1024", "movi v8.2d, #0"]
+h0, _ = haraka_slots(None)
+h4, s4 = haraka_slots(4)
+h3, s3 = haraka_slots(3)
+add("h", 5, 1, 200000, spread(h0, []), init=HI)
+add("h_q", 5, 1, 200000, spread(h0, restore_q("x2", "x3")), restore=1, init=HI)
+add("h_x", 5, 1, 200000, spread(h0, restore_x("x2", "x3")), restore=1, init=HI)
+add("h_x345", 5, 1, 200000, spread(h3, restore_x("x2", "x3"), s3), restore=1, init=HI)
+add("h_x45", 5, 1, 200000, spread(h4, restore_x("x2", "x3"), s4), restore=1, init=HI)
+macros.append(("PR_N", [x for s in proxy_slots() for x in s]))
+for name, kind in (("PR_Q", 'q'), ("PR_X", 'x')):
+    items = proxy_restore(kind)
+    macros.append((name, items[:1] + spread(proxy_slots(), items[1:], 2)))
+OFFS = ",".join(str(8 * r) for r in range(32))
+add("p", 6, 1, 40000, [f".irp o, {OFFS}", "PR_N \\o", ".endr"])
+add("p_q", 6, 1, 40000, [f".irp o, {OFFS}", "PR_Q \\o", ".endr"], restore=2)
+add("p_x", 6, 1, 40000, [f".irp o, {OFFS}", "PR_X \\o", ".endr"], restore=2)
+
+
+def c(line):
+    return '"' + line.replace('\\', '\\\\').replace('"', '\\"') + '\\n"'
+
+
+HEAD = r'''/* a53load CPU...: what does the Cortex-A53 pay for 128-bit loads, and can the key restore hide under NEON work?
+ * (S8 code plan step 2, 2026-12-26.) Not part of the miner. GENERATED by tests/a53load_gen.py: change that, not this.
+ * tools/phone-perf.sh mode "jump" with sels COMMIT:a53load builds it (clang -O2) and runs it as root on each listed cpu.
+ *
+ * ncnn's A53 notes (fmla code): a 128-bit vector load cannot dual-issue and holds issue 2 cycles, a 64-bit vector load
+ * 1 cycle, a 64-bit integer load pairs with NEON for free, and a 64-bit insert pairs with a 64-bit load. A 2.3 hash on
+ * the A53 has ~350 128-bit loads (clhash ~250, restore 64, Haraka 35); nothing in the miner works around them yet.
+ * Every line is cycles per unit net of the empty loop, with instructions and L1 data refills per unit:
+ *   s_*   stream: 8 chains of AESE+AESMC / EOR / PMULL2 (32 NEON instructions, issue-bound), plus 8 loads or stores of
+ *         one form, one per three slots, into registers nothing reads: n0 none, q LDR Q, pq LDP Q (4 x 2), d LDR D,
+ *         x LDR X, px LDP X, split LDR D + LDR X + INS (ncnn's form), gpr LDP X + FMOV D + INS, sq STR Q, spx STP X
+ *   c_*   chain: the 2.3 step's latency-bound chain (two dependent PMULL2s, 10 NEON instructions), whose two row
+ *         operands come from loads issued one unit earlier (like the row LDP Q at the round head): same forms
+ *   k_*   key load on the chain: FMOV X <- acc, AND, load key[index], EOR, PMULL2, EOR; q, split, gpr, d (d is 64 bits
+ *         only, the latency floor)
+ *   r_*   restore of 64 key positions from the pristine copy: q = the miner's _b4 (LDR Q / STR Q, eight per batch),
+ *         q16 = sixteen per batch, qo = batches of eight with the next batch's loads before this batch's stores,
+ *         x = integer (ADD + LDP X + ADD + STP X, four per batch), x4 = integer from byte offsets (2 LDR X + 2 STR X)
+ *   h*    a Haraka512-like block (5 rounds, 40 AESE+AESMC pairs, 32 mix zips, 20 key LDP Q): h alone; h_q / h_x with
+ *         the q / x restore spread through it; h_x345 / h_x45 the x restore only after the last round key is loaded,
+ *         with rounds 3-5 / 4-5's keys loaded early (the miner's Haraka reads its keys from the mutated key, so the
+ *         restore cannot start before its last key load)
+ *   p*    a 32-round clhash-like proxy (key loads and stores at indices from the accumulator, the row, the 2.3
+ *         chain): p alone, p_q / p_x with two positions of a second key restored per round (plan step 6: restore the
+ *         previous nonce's key during this nonce's clhash, two keys used in turn)
+ * Verdicts against the adoption bar (user, 2026-12-26: a stable gain of 0.2% of the phone counts, about 23 cycles per
+ * A53 hash: an A53 hash is ~3,670 cycles on CPU3 and the four A53s give ~32% of an S8's hashrate): step 4 (split loads)
+ * counts if splitting saves 23 cycles over the ~170 128-bit loads per hash that sit off the critical path (0.14 each);
+ * steps 5-6 count if the interleaved integer restore saves 23 cycles against the block (or rounds) followed by the
+ * fastest Q restore alone. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/perf_event.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#if !defined(__aarch64__)
+int main(void) { puts("a53load: AArch64 only"); return 1; }
+#else
+struct ctx { uint8_t *buf, *key; const uint8_t *pri; const uint32_t *jr, *jo; uint8_t *keyb; };
+'''
+
+ASM_PRE = [
+    ".text", ".arch_extension crypto",
+    # x0 = buf (4 KB), x1 = keyb, x2 = key, x3 = pristine, x4 = journals (16 x 64 positions), x5 = passes,
+    # x6 = journal pointer, x7 = end of the journals, x25 = 0x1ff0, x26 = keyb + 8, x27 = pristine + 8, x28 = key + 8
+    ".macro AL_HEAD name, joff", ".p2align 6", ".global al_\\name", ".type al_\\name, %function", "al_\\name:",
+    "stp x19, x20, [sp, #-176]!", "stp x21, x22, [sp, #16]", "stp x23, x24, [sp, #32]", "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]", "stp d8, d9, [sp, #80]", "stp d10, d11, [sp, #96]", "stp d12, d13, [sp, #112]",
+    "stp d14, d15, [sp, #128]", "stp x29, x30, [sp, #144]", "mov x5, x1", "ldr x2, [x0, #8]", "ldr x3, [x0, #16]", "ldr x4, [x0, #\\joff]",
+    "ldr x1, [x0, #40]", "ldr x0, [x0]", "mov x6, x4", "add x7, x4, #4096", "add x26, x1, #8", "add x27, x3, #8",
+    "add x28, x2, #8", "mov x25, #0x1ff0", "add x9, x0, #2560"] + \
+    [f"ldp q{2 * i}, q{2 * i + 1}, [x9, #{32 * i}]" for i in range(16)] + [".endm",
+    ".macro AL_LOOP", "add x6, x6, #256", "cmp x6, x7", "csel x6, x4, x6, eq", "subs x5, x5, #1", "b.ne 1b", ".endm",
+    ".macro AL_TAIL name", "ldp x29, x30, [sp, #144]", "ldp d14, d15, [sp, #128]", "ldp d12, d13, [sp, #112]", "ldp d10, d11, [sp, #96]",
+    "ldp d8, d9, [sp, #80]", "ldp x27, x28, [sp, #64]", "ldp x25, x26, [sp, #48]", "ldp x23, x24, [sp, #32]",
+    "ldp x21, x22, [sp, #16]", "ldp x19, x20, [sp], #176", "mov x0, #0", "ret", ".size al_\\name, .-al_\\name", ".endm"]
+
+out = [HEAD]
+out.append("#define AL_DECL(n) uint64_t al_##n(const struct ctx *c, uint64_t passes);")
+names = [f["name"] for f in funcs]
+for i in range(0, len(names), 8):
+    out.append(" ".join(f"AL_DECL({n})" for n in names[i:i + 8]))
+out.append("\n__asm__(")
+for line in ASM_PRE:
+    out.append(c(line))
+for name, lines in macros:
+    out.append(c(f".macro {name} o"))
+    out += [c(x) for x in lines]
+    out.append(c(".endm"))
+for f in funcs:
+    out.append(f"/* {f['name']} */")
+    out.append(c(f"AL_HEAD {f['name']}, {f['joff']}"))
+    out += [c(x) for x in f["init"]]
+    out += [c(".p2align 6"), c("1:")]
+    if f["rept"] > 1:
+        out.append(c(f".rept {f['rept']}"))
+    out += [c(x) for x in f["body"]]
+    if f["rept"] > 1:
+        out.append(c(".endr"))
+    out += [c("AL_LOOP"), c(f"AL_TAIL {f['name']}")]
+out.append(c(".purgem AL_HEAD") + "\n" + c(".purgem AL_LOOP") + "\n" + c(".purgem AL_TAIL"))
+for name, _ in macros:
+    out.append(c(f".purgem {name}"))
+out.append(");\n")
+out.append("typedef uint64_t (*alf)(const struct ctx *, uint64_t);")
+out.append("struct var { alf f; const char *name; int fam, units, restore; uint64_t passes; };")
+out.append("static const struct var V[] = {")
+for f in funcs:
+    out.append(f"\t{{ al_{f['name']}, \"{f['name']}\", {f['fam']}, {f['units']}, {f['restore']}, {f['niter']} }},")
+out.append("};")
+
+MAIN = r'''#define NV ((int)(sizeof(V) / sizeof(V[0])))
+#ifndef AL_ROUNDS
+#define AL_ROUNDS 8
+#endif
+enum { ROUNDS = AL_ROUNDS, NJ = 16 };
+static int fd[3] = { -1, -1, -1 };
+static double cyc[NV][ROUNDS], ins[NV][ROUNDS], l1[NV][ROUNDS], mc[NV], lo[NV], hi[NV], mi[NV], ml[NV];
+
+static int counter(uint32_t type, uint64_t config)
+{
+	struct perf_event_attr e; memset(&e, 0, sizeof(e));
+	e.size = sizeof(e); e.type = type; e.config = config; e.exclude_kernel = 1; e.exclude_hv = 1;
+	return (int)syscall(__NR_perf_event_open, &e, 0, -1, -1, 0);
+}
+static uint64_t rd(int f) { uint64_t v = 0; if (f < 0 || read(f, &v, 8) != 8) return 0; return v; }
+static int vi(const char *n) { for (int v = 0; v < NV; v++) if (!strcmp(V[v].name, n)) return v; return 0; }
+static double C(const char *n) { return mc[vi(n)]; }
+/* the adoption bar: 0.2% of an S8 = 23 cycles per A53 hash (3,670 cycles on CPU3, the A53s give ~32% of the phone) */
+#define BAR 23.0
+static double PH(double cycles) { return 100.0 * cycles / 3670.0 * 0.32; }
+
+int main(int argc, char **argv)
+{
+	struct ctx c; uint8_t *buf, *key, *keyb, *pri; uint32_t *jr, *jo;
+	if (posix_memalign((void **)&buf, 64, 4096) || posix_memalign((void **)&key, 64, 8192) || posix_memalign((void **)&keyb, 64, 8192)
+			|| posix_memalign((void **)&pri, 64, 8192) || posix_memalign((void **)&jr, 64, NJ * 256) || posix_memalign((void **)&jo, 64, NJ * 256)) return 1;
+	uint64_t s = 0x9e3779b97f4a7c15ull;
+	for (int i = 0; i < NJ * 64; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; jr[i] = (uint32_t)(s >> 40) & 511; jo[i] = jr[i] * 16; }
+	for (int i = 0; i < 4096; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; buf[i] = (uint8_t)(s >> 32); }
+	for (int i = 0; i < 8192; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; pri[i] = (uint8_t)(s >> 24); key[i] = pri[i]; keyb[i] = 0; }
+	c.buf = buf; c.key = key; c.pri = pri; c.jr = jr; c.jo = jo; c.keyb = keyb;
+	/* check: one pass over the 16 journals must leave the restored key equal to the pristine copy at every journal position */
+	for (int v = 0; v < NV; v++) {
+		if (!V[v].restore) continue;
+		uint8_t *t = V[v].restore == 2 ? keyb : key;
+		memset(t, 0, 8192); V[v].f(&c, NJ);
+		int bad = 0; for (int i = 0; i < NJ * 64; i++) if (memcmp(t + 16 * jr[i], pri + 16 * jr[i], 16)) bad++;
+		if (bad) { printf("a53load: %s restored %d positions wrong\n", V[v].name, bad); return 1; }
+	}
+	memcpy(key, pri, 8192);
+	printf("a53load: restore checks passed (%d variants)\n", NV);
+	for (int a = 1; a < argc || a == 1; a++) {
+		const int cpu = argc > 1 ? atoi(argv[a]) : -1;
+		if (cpu >= 0) { cpu_set_t m; CPU_ZERO(&m); CPU_SET(cpu, &m); if (sched_setaffinity(0, sizeof(m), &m)) { printf("cpu%d: cannot pin (%s)\n", cpu, strerror(errno)); continue; } }
+		for (int k = 0; k < 3; k++) if (fd[k] >= 0) { close(fd[k]); fd[k] = -1; }
+		fd[0] = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+		fd[1] = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
+		fd[2] = counter(PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16));
+		printf("a53load cpu%d: counters %s, %d rounds in alternating order\n", cpu, fd[0] >= 0 ? "on" : "OFF", ROUNDS);
+		for (int v = 0; v < NV; v++) V[v].f(&c, V[v].passes / 4 + 1);   /* warm up */
+		for (int r = 0; r < ROUNDS; r++)
+			for (int vv = 0; vv < NV; vv++) {
+				const int v = (r & 1) ? NV - 1 - vv : vv;
+				const uint64_t c0 = rd(fd[0]), i0 = rd(fd[1]), m0 = rd(fd[2]);
+				V[v].f(&c, V[v].passes);
+				const uint64_t c1 = rd(fd[0]), i1 = rd(fd[1]), m1 = rd(fd[2]);
+				cyc[v][r] = (double)(c1 - c0) / V[v].passes; ins[v][r] = (double)(i1 - i0) / V[v].passes; l1[v][r] = (double)(m1 - m0) / V[v].passes;
+			}
+		/* per pass of the loop; the empty loop's own pass is subtracted, then divided by the units per pass */
+		double e = 0, ei = 0; for (int r = 0; r < ROUNDS; r++) { e += cyc[0][r] / ROUNDS; ei += ins[0][r] / ROUNDS; }
+		static const char *const FAM[] = { "loop", "stream", "chain", "keyload", "restore", "haraka", "proxy" };
+		static const char *const UNIT[] = { "pass", "unit", "unit", "round", "restore", "block", "32 rounds" };
+		for (int v = 0; v < NV; v++) {
+			const double u = V[v].units, sub = v ? e : 0, subi = v ? ei : 0;
+			mc[v] = mi[v] = ml[v] = 0; lo[v] = 1e30; hi[v] = 0;
+			for (int r = 0; r < ROUNDS; r++) {
+				const double x = (cyc[v][r] - sub) / u;
+				mc[v] += x / ROUNDS; mi[v] += (ins[v][r] - subi) / u / ROUNDS; ml[v] += l1[v][r] / u / ROUNDS;
+				if (x < lo[v]) lo[v] = x; if (x > hi[v]) hi[v] = x;
+			}
+			printf("a53load cpu%d %-7s %-7s %8.1f cycles per %s (%.1f-%.1f), %7.1f instructions, L1d refills %.2f\n",
+				cpu, FAM[V[v].fam], V[v].name, mc[v], UNIT[V[v].fam], lo[v], hi[v], mi[v], ml[v]);
+		}
+		if (fd[0] < 0) { printf("a53load cpu%d: no cycle counter, no verdicts\n", cpu); if (argc <= 1) break; continue; }
+		/* (a) cost per 128-bit load (or store), net of the NEON work around it */
+		const double s0 = C("s_n0"), c0 = C("c_n0");
+		const double sq = (C("s_q") - s0) / 8, spq = (C("s_pq") - s0) / 8, ssp = (C("s_split") - s0) / 8, sgp = (C("s_gpr") - s0) / 8;
+		const double cq = (C("c_q") - c0) / 2, cpq = (C("c_pq") - c0) / 2, csp = (C("c_split") - c0) / 2, cgp = (C("c_gpr") - c0) / 2;
+		printf("a53load cpu%d LOADS in the NEON stream, cycles each: LDR Q %.2f, LDP Q %.2f per register, split %.2f, gpr %.2f, LDR D %.2f, LDR X %.2f, LDP X %.2f, STR Q %.2f, STP X %.2f\n",
+			cpu, sq, spq, ssp, sgp, (C("s_d") - s0) / 8, (C("s_x") - s0) / 8, (C("s_px") - s0) / 8, (C("s_sq") - s0) / 8, (C("s_spx") - s0) / 8);
+		printf("a53load cpu%d LOADS beside the 2.3 chain, cycles each: LDR Q %.2f, LDP Q %.2f per register, split %.2f, gpr %.2f, LDR D %.2f\n",
+			cpu, cq, cpq, csp, cgp, (C("c_d") - c0) / 2);
+		printf("a53load cpu%d KEY LOAD on the chain, cycles per round against LDR Q: split %+.2f, gpr %+.2f, 64-bit only %+.2f\n",
+			cpu, C("k_split") - C("k_q"), C("k_gpr") - C("k_q"), C("k_d") - C("k_q"));
+		const double bs = sq < spq ? sq : spq, bc = cq < cpq ? cq : cpq;
+		const double gs = bs - (ssp < sgp ? ssp : sgp), gc = bc - (csp < cgp ? csp : cgp), g = gs > gc ? gs : gc;
+		printf("a53load cpu%d STEP 4 (split loads off the critical path): saves %.2f cycles per 128-bit load in the stream, %.2f beside the chain, ~%.0f cycles per hash (%.2f%% of the phone) for 170 loads: %s\n",
+			cpu, gs, gc, 170 * g, PH(170 * g), 170 * g >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
+		/* (b), (c) restores alone and spread through other work */
+		const double rq = C("r_q"), rx = C("r_x"), h = C("h"), p = C("p");
+		const double rqb = C("r_q16") < C("r_qo") ? C("r_q16") : C("r_qo"), rqbest = rqb < rq ? rqb : rq;
+		printf("a53load cpu%d RESTORE of 64 positions alone: Q _b4 (the miner's) %.1f, Q 16 per batch %.1f, Q overlapped %.1f, integer LDP / STP %.1f, integer from byte offsets %.1f cycles\n",
+			cpu, rq, C("r_q16"), C("r_qo"), rx, C("r_x4"));
+		printf("a53load cpu%d RESTORE BATCHES: the faster of 16 per batch / overlapped saves %.1f cycles per hash against _b4 (%.2f%% of the phone): %s\n",
+			cpu, rq - rqb, PH(rq - rqb), rq - rqb >= BAR ? "CANDIDATE for the miner (at least 23 cycles)" : "under 23 cycles");
+		const char *const HV[] = { "h_q", "h_x", "h_x345", "h_x45", "p_q", "p_x" };
+		for (int k = 0; k < 6; k++) {
+			const double base = k < 4 ? h : p, own = (k == 0 || k == 4) ? rq : rx, add = C(HV[k]) - base;
+			printf("a53load cpu%d SPREAD %-6s costs %6.1f cycles = %5.1f%% of its own restore; saves %+.1f cycles per hash against %s then Q _b4, %+.1f against the fastest Q restore\n",
+				cpu, HV[k], add, 100 * add / own, base + rq - C(HV[k]), k < 4 ? "the block" : "the rounds", base + rqbest - C(HV[k]));
+		}
+		const double h5 = C("h_x345") < C("h_x45") ? C("h_x345") : C("h_x45"), g5 = h + rqbest - h5, g6 = p + rqbest - C("p_x");
+		printf("a53load cpu%d STEP 5 (integer restore inside Haraka after its last key load): saves %.1f cycles per hash against the fastest Q restore (%.2f%% of the phone): %s\n",
+			cpu, g5, PH(g5), g5 >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
+		printf("a53load cpu%d STEP 6 proxy (integer restore of the other key, two positions per round): saves %.1f cycles per hash (%.2f%% of the phone, L1 refills %.2f vs %.2f per hash): %s\n",
+			cpu, g6, PH(g6), ml[vi("p_x")], ml[vi("p")], g6 >= BAR ? "KEEP (at least 23 cycles)" : "DROP (under 23 cycles)");
+		if (argc <= 1) break;
+	}
+	return 0;
+}
+#endif
+'''
+out.append(MAIN)
+print("\n".join(out))

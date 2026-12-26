@@ -309,6 +309,15 @@ static void verus_scan_cpuinfo()
 	}
 	fclose(f);
 }
+#if defined(VERUS_PERCORE) && defined(VERUS_PRISTINE)
+/* a Galaxy S8 (Exynos 8895): Mongoose M2 big cores next to its Cortex-A53s. The A53's 2.3 test forms were measured
+ * only there, so only there does the A53 get one of them as its default */
+static bool verus_m2_phone()
+{
+	for (int i = 0; i < 1024; i++) if (g_impl[i] == 0x53 && g_part[i] == 0x001) return true;
+	return false;
+}
+#endif
 #endif
 /* x2percore: which two-nonce code to use on an out-of-order core (SEL bit 0 = branch-free choice in
  * case 0x14, bit 1 = same in case 0x18, which costs extra divides). Measured on S8/S20:
@@ -1243,6 +1252,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 			if (x == 0) return -3;   /* VERUS_SEL1=0: always the plain single-nonce loop */
 #ifdef VERUS_ALL_VARIANTS
 			if (x == 328832 || x == 459904) return (int)x;   /* dropped testing aids (32-bit journal, Astra round 4) */
+			if (x == 256816840) return (int)x;   /* dropped testing aid (the case-table index in one instruction) */
 #endif
 			return (x == 263552 || x == 394624 || x == 263304 || x == 263808 || x == 263816 || x == 267912 || x == 394376 || x == 787592 || x == 792200 || x == 923272 || x == 800392 || x == 931464 || x == 964232 || x == 3061384 || x == 964296 || x == 34518728 || x == 51295944 || x == 118404808 || x == 252622536 || x == 269366920 || x == 269399752 || x == 17708680 || x == 17741512 || x == 286176968 || x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
 		int use1 = sel1;
@@ -1251,7 +1261,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		 * thread, simpleperf 2026-11-11: 55.4 -> 48.1 mispredicts, 2376 -> 2135 instructions, 3322 -> 3076
 		 * cycles per hash, 506.5 -> 547.1 kH/s (+8.0%, two runs each; s128 without fold: 502). The A55 has its
 		 * own value below; other in-order cores (A510 ...) are not measured and keep the plain loop. */
-		if (sel1 == -1) { int cpu = sched_getcpu(); if (cpu >= 0 && cpu < 1024 && g_impl[cpu] == 0x41 && g_part[cpu] == 0xd03) use1 = 263296;
+		if (sel1 == -1) { int cpu = sched_getcpu(); if (cpu >= 0 && cpu < 1024 && g_impl[cpu] == 0x41 && g_part[cpu] == 0xd03) use1 = (v23 && verus_m2_phone()) ? 252622536 : 263296;
 			/* Cortex-A55: one lane with lean + 16-bit journal + batched restore (396416). S9 / S10, one thread
 			 * (2026-11-13): plain loop 536.9 / 593.5 kH/s -> 396416 574.0 / 633.5 (+6.9% / +6.7%); 1152 +5.4%,
 			 * 263296 +6.3%. Sustained all-core on the S9: 6.068 -> 6.212 MH/s (A55 only). */
@@ -1259,7 +1269,15 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 		/* 263296 = 1152 + batched key restore (bit 18: four rounds per step, loads before stores). S8 A53, one
 		 * thread, two runs each (2026-11-12): 1152 540.9 / 541.8 kH/s, 263296 542.0 / 543.9. Lean on the A53,
 		 * split: 3200 526, + 16-bit journal 535-539, + batched restore 533, both 540 = the fold level, with
-		 * 100 fewer instructions per hash; nothing beats 1152 + batch by more than noise. */
+		 * 100 fewer instructions per hash; nothing beats 1152 + batch by more than noise.
+		 * Galaxy S8 A53 in VerusHash 2.3: 252622536 = 263296 + the 2.3 rows in registers (bit 3), the preload in the
+		 * chain bodies (9), the next round's keys loaded before each case jump (12), the constant key mask (19), the
+		 * AES round keys first (13), case 0x18's remainder one step later (15), the chains' first key word from the
+		 * preload (6), the eight-per-batch key restore (17), and a round end in a fixed order (25) that also sets the
+		 * round constant (26) and hands the key positions and row offset to the bodies (27), all with clang's
+		 * Cortex-A55 schedule (24, piece 7). One S8, CPU3, one thread, 4 runs each (2026-12-26): 3,677 -> 3,146 cycles
+		 * per hash (-14.4%), each step measured against the form before it. Other phones' A53s are not measured and
+		 * keep 263296, as does 2.2 (the rows in registers are a 2.3-only form). */
 #endif
 		if (use1 >= 0) {
 			{ static __thread int logged1 = 0; if (!logged1) { logged1 = 1; applog(LOG_INFO, "Verus thread %d on cpu %d: single-nonce lane code, SEL %d%s", thr_id, sched_getcpu(), use1, use1 >= 1024 ? " (fold)" : ""); } }
@@ -1300,6 +1318,7 @@ one_again:
 				case 17741512: verus_scan_lanes<17741512 | VERUS_V23, 1>(&c); break;   /* testing aid: 964296 with the Cortex-A55-tuned rounds (SEL bit 24) */
 				case 286176968: verus_scan_lanes<286176968 | VERUS_V23, 1>(&c); break;   /* testing aid: 269399752 with the Cortex-A55-tuned rounds (SEL bit 24) */
 #ifdef VERUS_ALL_VARIANTS
+				case 256816840: verus_scan_lanes<256816840 | VERUS_V23, 1>(&c); break;   /* testing aid: 252622536 + the case-table index in one instruction (SEL bit 22), lost */
 				case 328832: verus_scan_lanes<328832 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + 32-bit journal (SEL bit 16) */
 				case 459904: verus_scan_lanes<459904 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, restore with the index shifted first (bit 17) */
 #endif

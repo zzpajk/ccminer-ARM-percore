@@ -198,7 +198,9 @@ off. It is off by default in every other phone; `VERUS_KEYPICK=1` turns it on fo
 
 VerusHash 2.3 is planned to replace 2.2 with solution version 9. The miner reads the solution version of
 each job and switches by itself: 2.2 up to version 8, 2.3 from version 9 on, so nothing needs changing
-when the network moves. Every per-core version above has a 2.3 form. To benchmark 2.3 before then, set
+when the network moves. Every per-core version above has a 2.3 form, and the Galaxy S8 runs its own 2.3 forms,
+measured there: SEL 1778392455 on the big cores and 252622536 on the small cores, which keeps the rows of each 2.3
+step in registers (about 14% fewer cycles per hash than 263296 on one A53). To benchmark 2.3 before then, set
 `VERUS_V23=1` (`VERUS_V23=0` forces 2.2); the start log says which one each thread runs, for example
 `Verus thread 0: VerusHash 2.3 (solution version 0, forced by VERUS_V23)`. The 2.3 code follows the
 reference in hellcatz/verushash-node (branch `verushash_v2_3_upgrade`); the VerusCoin daemon has not

@@ -1,0 +1,18 @@
+diff --git a/verus/verus_clhash_portable.cpp b/verus/verus_clhash_portable.cpp
+index e3a31f7..6f1ec8f 100644
+--- a/verus/verus_clhash_portable.cpp
++++ b/verus/verus_clhash_portable.cpp
+@@ -1715,8 +1715,11 @@ if (SEL & 2) {
+ 		}
+ 		default:
+ 			/* lean + fold: the index comes from inline asm, so tell the compiler that every value has a
+-			 * label (no range check in front of the table jump) */
+-			if (VERUS_FOLD && (SEL & 2048) && FIXC < 0) __builtin_unreachable();
++			 * label (no range check in front of the table jump). Fold without lean too (the A53's 263296,
++			 * 2026-12-26 audit): the index is at most 63 and all 64 values have a label, but with this default
++			 * going to case 0x1c clang 21 drops the label of index 63 into the default, so every round paid a
++			 * cmp + b.hi in front of the table load. */
++			if (VERUS_FOLD && FIXC < 0) __builtin_unreachable();
+ 			goto verus_case_1c;
+ 		}
+ 

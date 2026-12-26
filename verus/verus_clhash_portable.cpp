@@ -1989,9 +1989,16 @@ template<int SEL> struct verus_fp_sel<SEL, true> {
 /* the one-lane 2.3 clhash with the rows in registers (VERUS_RREG): its own function, because its computed gotos may
  * not share one with the other dispatch forms' labels */
 template<int SEL>
-static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t keyMask, uint16_t **fixrand_in,
+static void verus_rr_clhash(void **random, const unsigned char **buf, uint64_t keyMask_in, uint16_t **fixrand_in,
 		uint16_t **fixrandex_in, __m128i **g_prand_in, __m128i **g_prandex_in, uint64_t *out)
 {
+	/* SEL bit 19 (524288) here, "K9" (VERUS_SEL1=787592 = 263304 + bit 19; 2026-12-26 audit): the key mask as the
+	 * constant 511 that every caller passes (verus_x2.h). The pinned (out-of-line) clhash only sees a run-time mask:
+	 * clang 21 then masks each key position twice per round (keyMask & 0xffff for the address, keyMask for the 16-bit
+	 * journal store) after a separate shift; with 511 both are one UBFX. Bit 19's fold-index form has no effect here. */
+	constexpr bool K9 = (SEL & 524288) != 0;
+	if (K9 && keyMask_in != 511) __builtin_trap();
+	const uint64_t keyMask = K9 ? 511 : keyMask_in;
 	/* rows in registers (SEL bit 3 with one lane, VERUS_RREG; S8 audit 2026-12-26). On the in-order Cortex-A53 a
 	 * 128-bit load holds issue ~2 cycles, and the phone's cycle samples put ~290 cycles of every 3,670-cycle hash on
 	 * the loads of the round's row words: pbuf / pbsf in the case bodies and the 2.3 step's two words. Here each
@@ -2475,6 +2482,10 @@ template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG) | VERUS_V23>(void **
 /* VERUS_SEL1=267912: 263816 + the next round's two keys loaded in front of its jump (SEL bit 12 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
+#if VERUS_GROUP(3)
+/* VERUS_SEL1=787592: 263304 with the key mask as the constant 511 (SEL bit 19 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 524288) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 #if VERUS_GROUP(5)
 template void verusclhash_port2_2_xN<2, 7301 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, (7298 | VERUS_R18 | VERUS_R18S) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2498,6 +2509,9 @@ template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(0)
+/* VERUS_SEL1=792200 / 923272: rows in registers with all three of the audit's additions (chain preload, the keys loaded
+ * in front of the jump, the constant key mask); 923272 = the same with the b8 restore (the same clhash) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* four lanes (VERUS_X4=1, testing aid for the 64 KB-L1D big cores) */
 template void verusclhash_port2_2_xN<4, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<5, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

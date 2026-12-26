@@ -71,6 +71,36 @@ static inline void verus_fixkey_pristine_b4(const uint16_t * __restrict fixrand,
 	}
 }
 
+/* SEL bit 17 (131072) with bit 18 and without lean / goto / j32, "b16" (S8 plan step 3, 2026-12-26): the same restore
+ * with eight rounds per step, sixteen key loads, then sixteen stores. On the A53 a 128-bit load holds issue two
+ * cycles and the loads of a step wait less on the index loads in front of them: tests/a53restore.c (s8-e22501 0226)
+ * restores 64 positions in 288 cycles four rounds per step and in 258 eight per step. Not a clhash bit. */
+#if defined(__aarch64__)
+/* all sixteen loads before the first store: without it clang interleaves them through four registers (a rolling _b4) */
+#define VERUS_B16_ORDER(v) __asm__("" : "+w"(v[0]), "+w"(v[1]), "+w"(v[2]), "+w"(v[3]), "+w"(v[4]), "+w"(v[5]), "+w"(v[6]), "+w"(v[7]), \
+		"+w"(v[8]), "+w"(v[9]), "+w"(v[10]), "+w"(v[11]), "+w"(v[12]), "+w"(v[13]), "+w"(v[14]), "+w"(v[15]))
+#else
+#define VERUS_B16_ORDER(v) ((void)0)
+#endif
+static inline void verus_fixkey_pristine_b16(const uint16_t * __restrict fixrand, const uint16_t * __restrict fixrandex,
+		__m128i * __restrict key, const __m128i * __restrict pristine)
+{
+	typedef uint64_t __attribute__((may_alias)) u64a;
+	const u64a *fa = (const u64a *)fixrand, *fb = (const u64a *)fixrandex;
+	for (int i = 0; i < 8; i += 2) {
+		uint64_t p[16];
+		for (int h = 0; h < 2; h++) {
+			const uint64_t a = fa[i + h], b = fb[i + h];
+			p[8 * h + 0] = a & 0xffff; p[8 * h + 1] = b & 0xffff; p[8 * h + 2] = (a >> 16) & 0xffff; p[8 * h + 3] = (b >> 16) & 0xffff;
+			p[8 * h + 4] = (a >> 32) & 0xffff; p[8 * h + 5] = (b >> 32) & 0xffff; p[8 * h + 6] = a >> 48; p[8 * h + 7] = b >> 48;
+		}
+		__m128i v[16];
+		for (int j = 0; j < 16; j++) v[j] = pristine[p[j]];
+		VERUS_B16_ORDER(v);
+		for (int j = 0; j < 16; j++) key[p[j]] = v[j];
+	}
+}
+
 static inline void verus_fixkey_pristine_sel_b4(const uint16_t * __restrict sj16, __m128i * __restrict key, const __m128i * __restrict pristine)
 {
 	typedef uint64_t __attribute__((may_alias)) u64a;
@@ -165,6 +195,8 @@ static inline void verus_fixkey_pristine_sel(const uint16_t * __restrict sj16, _
  * fewer instructions, 459904 +0.12 / +0.15%. perf record: _b4 and _j32 both take 7.9% of the cycles (~290 per hash),
  * so the restore waits on its 128 key loads and stores, not on the index arithmetic.
  * bit 18 (262144): batch, key restore four rounds per step (verus_fixkey_pristine_b4 / _sel_b4); not a clhash bit.
+ * bit 17 (131072) with bit 18 and without lean / goto / j32: b16, the restore eight rounds per step
+ * (verus_fixkey_pristine_b16); not a clhash bit there. VERUS_SEL1=394368 (the A53's 263296 + b16), testing aid.
  * Three lanes (VERUS_X3=1 at run time, Mongoose M1/M2 with 3456 or 265600): verusclhash_port2_2_xN<3, 3200>.
  * bit 12 (4096): threaded dispatch, every case body ends with its own jump to the next case (computed goto,
  * bodies specialised per fold index; needs bit 1024; instantiated: 5248 7296; scan values 5504 7552).

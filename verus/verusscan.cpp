@@ -1214,7 +1214,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 #ifdef VERUS_ALL_VARIANTS
 			if (x == 328832 || x == 459904) return (int)x;   /* dropped testing aids (32-bit journal, Astra round 4) */
 #endif
-			return (x == 787584 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
+			return (x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
 		/* Cortex-A53: one lane through the lane code with fold (1152) instead of the plain loop. S8, one
@@ -1244,6 +1244,7 @@ one_again:
 				case 396416: verus_scan_lanes<396416 | VERUS_V23, 1>(&c); break;
 				case 263296: verus_scan_lanes<263296 | VERUS_V23, 1>(&c); break;
 				case 787584: verus_scan_lanes<787584 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + two-instruction fold index */
+				case 394368: verus_scan_lanes<394368 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + key restore eight rounds per step (b16, SEL bit 17) */
 #ifdef VERUS_ALL_VARIANTS
 				case 328832: verus_scan_lanes<328832 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + 32-bit journal (SEL bit 16) */
 				case 459904: verus_scan_lanes<459904 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, restore with the index shifted first (bit 17) */

@@ -1244,7 +1244,7 @@ extern "C" int scanhash_verus(int thr_id, struct work *work, uint32_t max_nonce,
 #ifdef VERUS_ALL_VARIANTS
 			if (x == 328832 || x == 459904) return (int)x;   /* dropped testing aids (32-bit journal, Astra round 4) */
 #endif
-			return (x == 263552 || x == 394624 || x == 263304 || x == 263808 || x == 263816 || x == 267912 || x == 394376 || x == 787592 || x == 792200 || x == 923272 || x == 800392 || x == 931464 || x == 939656 || x == 947848 || x == 964232 || x == 3061384 || x == 964296 || x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
+			return (x == 263552 || x == 394624 || x == 263304 || x == 263808 || x == 263816 || x == 267912 || x == 394376 || x == 787592 || x == 792200 || x == 923272 || x == 800392 || x == 931464 || x == 964232 || x == 3061384 || x == 964296 || x == 269366920 || x == 269399752 || x == 17708680 || x == 17741512 || x == 286176968 || x == 787584 || x == 394368 || x == 537134208 || x == 1074005120 || x == 17040512 || x == 33817728 || x == 128 || x == 129 || x == 130 || x == 131 || x == 160 || x == 163 || x == 192 || x == 224 || x == 640 || x == 672 || x == 1152 || x == 1155 || x == 2176 || x == 3200 || x == 5248 || x == 7296 || x == 11392 || x == 27776 || x == 44160 || x == 3264 || x == 396480 || x == 263296 || x == 134272 || x == 396416 || x == 265344 || x == 306304) ? (int)x : -1; }();
 		int use1 = sel1;
 #ifdef VERUS_PERCORE
 		/* Cortex-A53: one lane through the lane code with fold (1152) instead of the plain loop. S8, one
@@ -1287,11 +1287,14 @@ one_again:
 				case 923272: verus_scan_lanes<923272 | VERUS_V23, 1>(&c); break;   /* testing aid: 792200 + the b8 key restore */
 				case 800392: verus_scan_lanes<800392 | VERUS_V23, 1>(&c); break;   /* testing aid: 792200 + the AES round keys loaded first (SEL bit 13) */
 				case 931464: verus_scan_lanes<931464 | VERUS_V23, 1>(&c); break;   /* testing aid: 923272 + the AES round keys loaded first (SEL bit 13) */
-				case 939656: verus_scan_lanes<939656 | VERUS_V23, 1>(&c); break;   /* testing aid: 923272 + the fixed-order 2.3 step (SEL bit 14) */
-				case 947848: verus_scan_lanes<947848 | VERUS_V23, 1>(&c); break;   /* testing aid: 923272 + bits 13 and 14 */
 				case 964232: verus_scan_lanes<964232 | VERUS_V23, 1>(&c); break;   /* testing aid: 931464 + case 0x18's remainder one step later (SEL bit 15) */
 				case 3061384: verus_scan_lanes<3061384 | VERUS_V23, 1>(&c); break;   /* testing aid: 964232 with the 0x18 dividends from integer loads (SEL bit 21) */
 				case 964296: verus_scan_lanes<964296 | VERUS_V23, 1>(&c); break;   /* testing aid: 964232 + the chains' first key word from the preload (SEL bit 6) */
+				case 269366920: verus_scan_lanes<269366920 | VERUS_V23, 1>(&c); break;   /* testing aid: 931464 + the early 2.3 step masks (SEL bit 28) */
+				case 269399752: verus_scan_lanes<269399752 | VERUS_V23, 1>(&c); break;   /* testing aid: 964296 + the early 2.3 step masks (SEL bit 28) */
+				case 17708680: verus_scan_lanes<17708680 | VERUS_V23, 1>(&c); break;   /* testing aid: 931464 with the Cortex-A55-tuned rounds (SEL bit 24) */
+				case 17741512: verus_scan_lanes<17741512 | VERUS_V23, 1>(&c); break;   /* testing aid: 964296 with the Cortex-A55-tuned rounds (SEL bit 24) */
+				case 286176968: verus_scan_lanes<286176968 | VERUS_V23, 1>(&c); break;   /* testing aid: 269399752 with the Cortex-A55-tuned rounds (SEL bit 24) */
 #ifdef VERUS_ALL_VARIANTS
 				case 328832: verus_scan_lanes<328832 | VERUS_V23, 1>(&c); break;   /* testing aid: 263296 + 32-bit journal (SEL bit 16) */
 				case 459904: verus_scan_lanes<459904 | VERUS_V23, 1>(&c); break;   /* testing aid: the same, restore with the index shifted first (bit 17) */

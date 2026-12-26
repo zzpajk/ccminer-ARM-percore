@@ -123,6 +123,7 @@ am__ccminer_SOURCES_DIST = elist.h miner.h compat.h compat/inttypes.h \
 	verus/verus_clhash_part3.cpp \
 	verus/verus_clhash_part4.cpp \
 	verus/verus_clhash_part5.cpp \
+	verus/verus_clhash_part6.cpp \
 	verus/verus_clhash_portable.cpp compat/winansi.c
 am__dirstamp = $(am__leading_dot)dirstamp
 @HAVE_WINDOWS_TRUE@am__objects_1 = compat/ccminer-winansi.$(OBJEXT)
@@ -140,6 +141,7 @@ am_ccminer_OBJECTS = ccminer-bignum.$(OBJEXT) ccminer-crc32.$(OBJEXT) \
 	verus/ccminer-verus_clhash_part3.$(OBJEXT) \
 	verus/ccminer-verus_clhash_part4.$(OBJEXT) \
 	verus/ccminer-verus_clhash_part5.$(OBJEXT) \
+	verus/ccminer-verus_clhash_part6.$(OBJEXT) \
 	verus/ccminer-verus_clhash_portable.$(OBJEXT) $(am__objects_1)
 ccminer_OBJECTS = $(am_ccminer_OBJECTS)
 am__DEPENDENCIES_1 =
@@ -177,6 +179,7 @@ am__depfiles_remade = ./$(DEPDIR)/ccminer-api.Po \
 	verus/$(DEPDIR)/ccminer-verus_clhash_part3.Po \
 	verus/$(DEPDIR)/ccminer-verus_clhash_part4.Po \
 	verus/$(DEPDIR)/ccminer-verus_clhash_part5.Po \
+	verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po \
 	verus/$(DEPDIR)/ccminer-verusscan.Po
 am__mv = mv -f
 AM_V_lt = $(am__v_lt_@AM_V@)
@@ -439,6 +442,7 @@ ccminer_SOURCES = elist.h miner.h compat.h compat/inttypes.h \
 	verus/verus_clhash_part3.cpp \
 	verus/verus_clhash_part4.cpp \
 	verus/verus_clhash_part5.cpp \
+	verus/verus_clhash_part6.cpp \
 	verus/verus_clhash_portable.cpp $(am__append_1)
 ccminer_LDFLAGS = $(PTHREAD_FLAGS) $(am__append_3)
 ccminer_LDADD = @LIBCURL@ @JANSSON_LIBS@ @PTHREAD_LIBS@ @WS2_LIBS@ \
@@ -574,6 +578,8 @@ verus/ccminer-verus_clhash_part4.$(OBJEXT): verus/$(am__dirstamp) \
 	verus/$(DEPDIR)/$(am__dirstamp)
 verus/ccminer-verus_clhash_part5.$(OBJEXT): verus/$(am__dirstamp) \
 	verus/$(DEPDIR)/$(am__dirstamp)
+verus/ccminer-verus_clhash_part6.$(OBJEXT): verus/$(am__dirstamp) \
+	verus/$(DEPDIR)/$(am__dirstamp)
 compat/$(am__dirstamp):
 	@$(MKDIR_P) compat
 	@: > compat/$(am__dirstamp)
@@ -616,6 +622,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@verus/$(DEPDIR)/ccminer-verus_clhash_part3.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@verus/$(DEPDIR)/ccminer-verus_clhash_part4.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@verus/$(DEPDIR)/ccminer-verus_clhash_part5.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@verus/$(DEPDIR)/ccminer-verusscan.Po@am__quote@ # am--include-marker
 
 $(am__depfiles_remade):
@@ -949,6 +956,20 @@ verus/ccminer-verus_clhash_part5.obj: verus/verus_clhash_part5.cpp
 @AMDEP_TRUE@@am__fastdepCXX_FALSE@	$(AM_V_CXX)source='verus/verus_clhash_part5.cpp' object='verus/ccminer-verus_clhash_part5.obj' libtool=no @AMDEPBACKSLASH@
 @AMDEP_TRUE@@am__fastdepCXX_FALSE@	DEPDIR=$(DEPDIR) $(CXXDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCXX_FALSE@	$(AM_V_CXX@am__nodep@)$(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ccminer_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS) -c -o verus/ccminer-verus_clhash_part5.obj `if test -f 'verus/verus_clhash_part5.cpp'; then $(CYGPATH_W) 'verus/verus_clhash_part5.cpp'; else $(CYGPATH_W) '$(srcdir)/verus/verus_clhash_part5.cpp'; fi`
+
+verus/ccminer-verus_clhash_part6.o: verus/verus_clhash_part6.cpp
+@am__fastdepCXX_TRUE@	$(AM_V_CXX)$(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ccminer_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS) -MT verus/ccminer-verus_clhash_part6.o -MD -MP -MF verus/$(DEPDIR)/ccminer-verus_clhash_part6.Tpo -c -o verus/ccminer-verus_clhash_part6.o `test -f 'verus/verus_clhash_part6.cpp' || echo '$(srcdir)/'`verus/verus_clhash_part6.cpp
+@am__fastdepCXX_TRUE@	$(AM_V_at)$(am__mv) verus/$(DEPDIR)/ccminer-verus_clhash_part6.Tpo verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po
+@AMDEP_TRUE@@am__fastdepCXX_FALSE@	$(AM_V_CXX)source='verus/verus_clhash_part6.cpp' object='verus/ccminer-verus_clhash_part6.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCXX_FALSE@	DEPDIR=$(DEPDIR) $(CXXDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCXX_FALSE@	$(AM_V_CXX@am__nodep@)$(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ccminer_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS) -c -o verus/ccminer-verus_clhash_part6.o `test -f 'verus/verus_clhash_part6.cpp' || echo '$(srcdir)/'`verus/verus_clhash_part6.cpp
+
+verus/ccminer-verus_clhash_part6.obj: verus/verus_clhash_part6.cpp
+@am__fastdepCXX_TRUE@	$(AM_V_CXX)$(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ccminer_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS) -MT verus/ccminer-verus_clhash_part6.obj -MD -MP -MF verus/$(DEPDIR)/ccminer-verus_clhash_part6.Tpo -c -o verus/ccminer-verus_clhash_part6.obj `if test -f 'verus/verus_clhash_part6.cpp'; then $(CYGPATH_W) 'verus/verus_clhash_part6.cpp'; else $(CYGPATH_W) '$(srcdir)/verus/verus_clhash_part6.cpp'; fi`
+@am__fastdepCXX_TRUE@	$(AM_V_at)$(am__mv) verus/$(DEPDIR)/ccminer-verus_clhash_part6.Tpo verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po
+@AMDEP_TRUE@@am__fastdepCXX_FALSE@	$(AM_V_CXX)source='verus/verus_clhash_part6.cpp' object='verus/ccminer-verus_clhash_part6.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCXX_FALSE@	DEPDIR=$(DEPDIR) $(CXXDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCXX_FALSE@	$(AM_V_CXX@am__nodep@)$(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ccminer_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS) -c -o verus/ccminer-verus_clhash_part6.obj `if test -f 'verus/verus_clhash_part6.cpp'; then $(CYGPATH_W) 'verus/verus_clhash_part6.cpp'; else $(CYGPATH_W) '$(srcdir)/verus/verus_clhash_part6.cpp'; fi`
 
 # This directory's subdirectories are mostly independent; you can cd
 # into them and run 'make' without going through this Makefile.
@@ -1317,6 +1338,7 @@ distclean: distclean-recursive
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part3.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part4.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part5.Po
+	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verusscan.Po
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
@@ -1385,6 +1407,7 @@ maintainer-clean: maintainer-clean-recursive
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part3.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part4.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part5.Po
+	-rm -f verus/$(DEPDIR)/ccminer-verus_clhash_part6.Po
 	-rm -f verus/$(DEPDIR)/ccminer-verusscan.Po
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic

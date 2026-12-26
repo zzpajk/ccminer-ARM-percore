@@ -19,8 +19,8 @@
 
 
 /* VERUS_SPLIT (set by build-verus.sh): this file is compiled in pieces, because all lane-code instantiations in one
- * compiler run need more than 2 GB of memory, which the 4 GB phones do not have. verus_clhash_part1.cpp ... part5.cpp
- * include this file with VERUS_PART = 1 ... 5: such a part holds only the instantiations in its VERUS_GROUP. The file
+ * compiler run need more than 2 GB of memory, which the 4 GB phones do not have. verus_clhash_part1.cpp ... part6.cpp
+ * include this file with VERUS_PART = 1 ... 6: such a part holds only the instantiations in its VERUS_GROUP. The file
  * itself is part 0: the last group and everything that is not a template. The parts are linked in the order of the
  * groups, this file last, so the binary is byte for byte the one a single compiler run gives (checked 2026-12-24).
  * Without VERUS_SPLIT everything is compiled here (tests, old builds). CI fails when a piece needs too much memory
@@ -59,7 +59,7 @@
 #define VERUS_R18S 134217728
 /* SEL bit 28, 2.3 testing aid (reviewer, 2026-12-01): in the 2.3 step, row[3] ^ rc and acc ^ rc are formed while the
  * first PMULL runs, so only one EOR (and the lane DUP) sits between the two PMULLs instead of two */
-#define VERUS_V23EM 268435456
+#define VERUS_V23EM 268435456   /* also with rows in registers (S8 A53 test forms 269366920 / 269399752, 2026-12-26) */
 /* SEL bit 29, 2.3 testing aid (user, 2026-12-20, "RCNEON"): the step's round constant rc = (hi -1, lo i + 1) lives in
  * a NEON register for the whole hash and advances by one vector ADD per round ({1, 0}), shared by both lanes of a
  * pair, instead of MOVI all-ones + MOV v.d[0], x per lane and round. Threaded dispatch (4096) and the plain loop. */
@@ -67,6 +67,14 @@
 #define VERUS_H14 4   /* SEL bit 2 with bit 0 on the 2.3 fold path: case 0x14's first AES round of pbuf / pbsf once per visit (bit 2 elsewhere: the old x2 full14 form) */
 #define VERUS_DEFER 256   /* SEL bit 8 with one lane: the other key's restore inside the clhash rounds (as in verus_clhash.h) */
 #define VERUS_RREG 8   /* SEL bit 3 with one lane: the 2.3 rows in registers (as in verus_clhash.h) */
+/* SEL bit 24 with rows in registers (VERUS_RRT55, S8 max-effort pass 2026-12-26): only names the forms instantiated in
+ * piece 6 (verus_clhash_part6.cpp), whose functions clang schedules with its Cortex-A55 model instead of the A53 model
+ * of the -mtune=cortex-a53 build (same instructions and target features). That A53 model gives every NEON instruction a
+ * latency of 6 cycles (LLVM AArch64SchedA53.td), where the S8's A53 runs a dependent EOR in about 1 (the a53load chain
+ * test); the A55 model (EOR 1, DUP 2, PMULL 3) is closer, and the in-order A53 runs the order it is given (the whole
+ * miner with -mtune=exynos-m3 cost its A53 threads 7% on 2026-11-30). The rounds never see the bit (its AES-row meaning
+ * is not used by these forms). */
+#define VERUS_RRT55 16777216
 #endif
 
 #include <assert.h>
@@ -2233,8 +2241,10 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 {
 #if defined(__GNUC__)
 	constexpr bool RR = N == 1 && (SEL & VERUS_RREG) && (SEL & 1024) && (SEL & 128) && (SEL & VERUS_V23);
-	static_assert(!RR || !(SEL & (VERUS_V23AT | VERUS_V23RC | VERUS_V23EM | VERUS_DEFER | 2048)), "rows in registers: the plain one-lane 2.3 fold form only");
-	if constexpr (RR) { verus_rr_clhash<SEL>(random, buf, keyMask, fixrand_in, fixrandex_in, g_prand_in, g_prandex_in, out); return; } else {
+	/* bit 28 (early step masks) is allowed: it only changes verus_v23_step_row, which the bodies share; bit 24 here is
+	 * VERUS_RRT55 (the forms of piece 6, whose code is tuned for the Cortex-A55), stripped before the rounds */
+	static_assert(!RR || !(SEL & (VERUS_V23RC | VERUS_DEFER | 2048)), "rows in registers: the plain one-lane 2.3 fold form only");
+	if constexpr (RR) { verus_rr_clhash<SEL & ~VERUS_RRT55>(random, buf, keyMask, fixrand_in, fixrandex_in, g_prand_in, g_prandex_in, out); return; } else {
 	/* (not instantiated for rows in registers, where SEL bit 13 means early round keys, not the goto dispatch) */
 #endif
 	/* Copy the per-lane pointers into locals first: with -fno-strict-aliasing the compiler would otherwise
@@ -2480,6 +2490,8 @@ void verusclhash_port2_2_xN(void **random, const unsigned char **buf, uint64_t k
 #if VERUS_GROUP(1)
 /* VERUS_SEL1=964232 (with the b8 restore): 931464 + case 0x18's remainder one chain step later (SEL bit 15 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=269399752 (with the b8 restore): 964296 + the early 2.3 step masks (SEL bit 28) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<2, 0>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #ifdef VERUS_ALL_VARIANTS
 template void verusclhash_port2_2_xN<2, 1>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2651,12 +2663,17 @@ template void verusclhash_port2_2_xN<2, 7297 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=267912: 263816 + the next round's two keys loaded in front of its jump (SEL bit 12 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* lost (0249, +38 / +57 cycles): CI only since 2026-12-26 */
 /* VERUS_SEL1=947848 (with the b8 restore): 792200 + early AES round keys (bit 13) + the fixed-order 2.3 step (bit 14) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 16384) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 #endif
 #if VERUS_GROUP(3)
 /* VERUS_SEL1=787592: 263304 with the key mask as the constant 511 (SEL bit 19 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 524288) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=269366920 (with the b8 restore): 931464 + the 2.3 step's row[3] ^ rc and acc ^ rc formed during its first PMULL
+ * (SEL bit 28), so one EOR instead of two sits between the step's two PMULLs in every round (S8 max-effort pass, 2026-12-26) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | VERUS_V23EM) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
 #if VERUS_GROUP(5)
 template void verusclhash_port2_2_xN<2, 7301 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2680,6 +2697,15 @@ template void verusclhash_port2_2_xN<3, 2211 | VERUS_V23>(void **, const unsigne
 template void verusclhash_port2_2_xN<3, 2209 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<3, 161 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 #endif
+#if VERUS_GROUP(6)
+/* piece 6 (verus_clhash_part6.cpp): every function here is tuned for the Cortex-A55 (VERUS_RRT55) */
+/* VERUS_SEL1=17708680 (with the b8 restore): 931464 with the Cortex-A55-tuned rounds (SEL bit 24 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=17741512 (with the b8 restore): 964296 with the Cortex-A55-tuned rounds (SEL bit 24 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+/* VERUS_SEL1=286176968 (with the b8 restore): 269399752 (964296 + early 2.3 step masks) with the Cortex-A55-tuned rounds (SEL bit 24 with rows in registers) */
+template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64 | VERUS_V23EM | VERUS_RRT55) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 #if VERUS_GROUP(0)
 /* VERUS_SEL1=964296 (with the b8 restore): 964232 + the chains' first key word from the preload in front of the jump (SEL bit 6 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 32768 | 64) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
@@ -2688,8 +2714,10 @@ template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 /* VERUS_SEL1=800392: 792200 + the round keys of case 0x10 and the 0x14 AES arm loaded first (SEL bit 13 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 8192) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#ifdef VERUS_ALL_VARIANTS   /* lost (0249, +38 cycles): CI only since 2026-12-26 */
 /* VERUS_SEL1=939656 (with the b8 restore): 792200 + the 2.3 step in a fixed instruction order (SEL bit 14 with rows in registers) */
 template void verusclhash_port2_2_xN<1, (1152 | VERUS_RREG | 512 | 4096 | 524288 | 16384) | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
+#endif
 /* four lanes (VERUS_X4=1, testing aid for the 64 KB-L1D big cores) */
 template void verusclhash_port2_2_xN<4, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);
 template void verusclhash_port2_2_xN<5, 2211 | VERUS_V23>(void **, const unsigned char **, uint64_t, uint16_t **, uint16_t **, __m128i **, __m128i **, uint64_t *);

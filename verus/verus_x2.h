@@ -57,7 +57,9 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	 * 2.3 step (testing aid). */
 	constexpr bool DEFER = N == 1 && (SEL & VERUS_DEFER) && (SEL & 128) && (SEL & VERUS_V23);
 	/* b16 (SEL bit 17 with the batch bit 18, without lean / goto / j32 / defer): the restore eight rounds per step, not a clhash bit either */
-	constexpr bool B16 = !DEFER && (SEL & 131072) && (SEL & 262144) && !(SEL & (2048 | 8192 | 65536));
+	/* rows in registers (one lane, SEL bit 3 with fold, pristine and 2.3): bit 13 there means early AES keys, not goto */
+	constexpr bool RRF = N == 1 && (SEL & 8) && (SEL & 1024) && (SEL & 128) && (SEL & VERUS_V23);
+	constexpr bool B16 = !DEFER && (SEL & 131072) && (SEL & 262144) && !(SEL & (2048 | 65536)) && (RRF || !(SEL & 8192));
 	static_assert(!B16 || (SEL & 128), "the b16 restore (SEL bits 17 + 18) needs the pristine restore (bit 128)");
 	static_assert(!DEFER || !(J32 || B16 || (SEL & (2048 | 8192))), "defer (one lane, SEL bit 8) goes with the 16-bit journal");
 	constexpr int CS = SEL & ~((DEFER ? 0 : 256) | 262144 | VERUS_PACKBUF | ((J32 || B16) ? 131072 : 0));   /* bits that matter to the clhash rounds */
@@ -70,7 +72,8 @@ static inline void Verus2hash_xN(unsigned char *const *hash, struct verus_lane *
 	constexpr bool A53PIN __attribute__((unused)) = N == 1 && (CS == A53V23 || CS == (A53V23 | 65536) || CS == (A53V23 | 524288)
 			|| CS == (A53V23 | 16777216) || CS == (A53V23 | 33554432) || CS == (A53V23 | 536870912)
 			|| CS == (A53V23 | VERUS_DEFER) || CS == (A53V23 | VERUS_DEFER | 131072) || CS == (A53V23 | VERUS_RREG)
-			|| CS == (A53V23 | 512) || CS == (A53V23 | VERUS_RREG | 512) || CS == (A53V23 | VERUS_RREG | 512 | 4096) || CS == (A53V23 | VERUS_RREG | 524288) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288));
+			|| CS == (A53V23 | 512) || CS == (A53V23 | VERUS_RREG | 512) || CS == (A53V23 | VERUS_RREG | 512 | 4096) || CS == (A53V23 | VERUS_RREG | 524288) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192)
+			|| CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 16384) || CS == (A53V23 | VERUS_RREG | 512 | 4096 | 524288 | 8192 | 16384));
 	void *rs[N]; const unsigned char *bf[N]; uint16_t *fr[N], *fre[N]; __m128i *gp[N], *gpx[N]; uint64_t im[N];
 	__m128i *dv[3] = { L[0].gp, (__m128i *)L[0].pristine, L[0].gpx };   /* defer: other key, pristine copy, previous journal */
 	__m128i **const gpa = DEFER ? dv : gp;

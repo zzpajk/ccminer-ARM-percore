@@ -22,6 +22,14 @@
 # plus what a screen-off test needs. Turns the screen off once for 10 s and back on; changes nothing else.
 set -u
 PW="$HOME/.prodwatch"
+if [ "${1:-}" = startprobe-stop ]; then   # end a probe that outlived its job (only processes running that one script)
+	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
+	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }
+	Q="$PW.probe.sh"; left() { "$SU" -c "for p in /proc/[0-9]*; do a=\$(tr '\\0' ' ' < \$p/cmdline 2>/dev/null); case \"\$a\" in 'sh $Q'*|'/system/bin/sh $Q'*) echo \"\${p#/proc/} \$a\";; esac; done" </dev/null 2>/dev/null; }
+	L=$(left); echo "found: ${L:-none}"
+	echo "$L" | while read -r p a; do [ -n "$p" ] && "$SU" -c "kill $p" </dev/null; done
+	sleep 2; L=$(left); echo "left: ${L:-none}"; [ -z "$L" ]; exit
+fi
 if [ "${1:-}" = startprobe ]; then
 	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }
@@ -47,7 +55,7 @@ if [ -n "$A" ]; then s0=$SECONDS; hit=""
 	[ -n "$hit" ] || echo "no ADB shell seen in 66 s"; fi
 scr before; input keyevent 223; sleep 10; scr "after sleep key"; input keyevent 224; sleep 2; scr "after wake key"
 EOS
-	timeout 105 "$SU" -c "/system/bin/sh $PW.probe.sh $$" </dev/null 2>&1; rm -f "$PW.probe.sh"
+	timeout 110 "$SU" -c "timeout 105 /system/bin/sh $PW.probe.sh $$" </dev/null 2>&1; rm -f "$PW.probe.sh"
 	echo "adb in Termux: $(command -v adb || echo none); setpriv: $(command -v setpriv || echo none); readelf: $(command -v readelf llvm-readelf | tr '\n' ' ')"
 	echo "watchdog, keep in front: $(grep -c 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null) lines, last: $(grep 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null | tail -3 | tr '\n' ';')"
 	exit 0

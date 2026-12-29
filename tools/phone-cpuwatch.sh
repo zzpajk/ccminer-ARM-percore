@@ -157,7 +157,7 @@ tmax() { temps | tr ' ' '\n' | sed -n 's/.*=\([0-9-]*\)C$/\1/p' | sort -n | tail
 cooling() { local o="" d c; for d in /sys/class/thermal/cooling_device*; do c=$(cat $d/cur_state 2>/dev/null); [ -n "$c" ] && [ "$c" -gt 0 ] 2>/dev/null || continue
 	o="$o $(cat $d/type 2>/dev/null):$c/$(cat $d/max_state 2>/dev/null)"; done; echo "${o# }"; }
 screen() { [ -n "$SU" ] || { echo "?"; return; }
-	timeout 10 "$SU" -c "dumpsys power" </dev/null 2>/dev/null | grep -m1 -oE 'mWakefulness=[A-Za-z]+' | cut -d= -f2; }
+	timeout 10 "$SU" -c "/system/bin/dumpsys power" </dev/null 2>/dev/null | grep -m1 -oE 'mWakefulness=[A-Za-z]+' | cut -d= -f2; }
 # --- CPU time snapshots: who used the CPUs between two moments (root sees all processes; without root only our own)
 SNAP="$HOME/verus-runs/.cpusnap"; rm -f "$SNAP".[12]
 SNAPCMD='echo @uptime; cat /proc/uptime; echo @stat; grep "^cpu[0-9]" /proc/stat; echo @irq; cat /proc/interrupts; for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "@freq ${c##*/}"; cat $c/cpufreq/stats/time_in_state; done; echo @proc; cat /proc/[0-9]*/stat'
@@ -289,7 +289,7 @@ shell_prep() { # copy the miner and the Termux libraries it needs to where the s
 # as root, before the miner starts: put it where an ADB shell's children live, then let it go
 SHPLACE='
 cd '$SHD' || exit 1; i=0; while [ ! -s pid ]; do i=$((i + 1)); [ $i -gt 100 ] && { echo "no pid"; exit 1; }; sleep 0.1; done
-p=$(cat pid); a=$(pidof adbd | cut -d" " -f1); [ -n "$a" ] || { echo "adbd is not running"; exit 1; }
+p=$(cat pid); PATH=$PATH:/system/bin; a=$(pidof adbd | cut -d" " -f1); [ -n "$a" ] || { echo "adbd is not running"; exit 1; }
 g=$(sed -n "s/^[0-9]*:cpuset://p" /proc/$a/cgroup); echo $p > /dev/cpuset$g/tasks || exit 1
 b=$(sed -n "s/^[0-9]*:schedtune://p" /proc/$a/cgroup); [ -n "$b" ] && echo $p > /dev/stune$b/tasks
 cat /proc/$a/oom_score_adj > /proc/$p/oom_score_adj
@@ -302,13 +302,14 @@ shell_stop() { [ "$START" = shell ] || return 0
 # one line per status, the same work for both ways of starting: groups, screen, and the CPUs each thread may use.
 # "own cores" = how many of the CPUs have a thread pinned to them; below the CPU count, a miner thread lost its core.
 start_sample() {
-	local o; o=$(timeout 15 "$SU" -c "p=$RP; echo \"@ \$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' /proc/\$p/status) \$(cat /proc/\$p/cpuset) \$(timeout 5 dumpsys power | sed -n 's/^ *mWakefulness=//p' | head -n 1)\"; for t in /proc/\$p/task/*; do echo \"\$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' \$t/status) \$(sed 's/.*) //' \$t/stat | cut -d' ' -f37)\"; done" </dev/null 2>/dev/null)
+	local o; o=$(timeout 15 "$SU" -c "p=$RP; echo \"@ \$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' /proc/\$p/status) \$(cat /proc/\$p/cpuset) \$(timeout 5 /system/bin/dumpsys power | sed -n 's/^ *mWakefulness=//p' | head -n 1)\"; for t in /proc/\$p/task/*; do echo \"\$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' \$t/status) \$(sed 's/.*) //' \$t/stat | cut -d' ' -f37)\"; done" </dev/null 2>/dev/null)
 	L_AL=$(echo "$o" | awk '$1 == "@" {print $2}')
 	L_ST=$(echo "$o" | awk -v n="$NCPU" '$1 == "@" { g = $3; w = $4; next } $1 ~ /^[0-9]+$/ { own[$1]++; if ($1 != $2) off++; next } { r = r " " $1 "@" $2 }
 		END { c = 0; for (i in own) c++; printf "group %s, screen %s, own cores %d/%d%s, other threads (allowed@last):%s", g, w, c, n, (off ? ", OFF THEIR CORE " off : ""), r }')
 }
 # keep the screen off: a root loop looks at the panel every 2 s (one small file) and presses "sleep" only when it is lit
 SCRLOOP='
+PATH=$PATH:/system/bin   # the job runner has only Termux programs on its PATH
 p=$1; stop=$2; mx=$3; s0=$SECONDS; n=0; t=0; trap "" HUP; f=""
 for x in /sys/class/backlight/panel/brightness /sys/class/backlight/*/brightness; do [ -r $x ] && { f=$x; break; }; done
 input keyevent 223; sleep 3; read -r off < $f
@@ -318,7 +319,7 @@ done
 echo "$n $t $f $off" > "$stop.n"; input keyevent 224
 '
 screen_start() { [ -n "$SCREEN" ] || return 0
-	if [ "$SCREEN" = on ]; then timeout 15 "$SU" -c "input keyevent 224" </dev/null; else
+	if [ "$SCREEN" = on ]; then timeout 15 "$SU" -c "PATH=/system/bin input keyevent 224" </dev/null; else
 		rm -f "$SCRSTOP" "$SCRSTOP.n"; "$SU" -c "set -- $$ $SCRSTOP $((MIN * 60 + 600)); $SCRLOOP" </dev/null >/dev/null 2>&1 &
 		sleep 5; fi; }
 screen_stop() { [ "$SCREEN" = off ] && [ ! -e "$SCRSTOP" ] || return 0; touch "$SCRSTOP"; sleep 4

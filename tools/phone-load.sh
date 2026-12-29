@@ -26,6 +26,7 @@ if [ "${1:-}" = startprobe ]; then
 	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }
 	cat > "$PW.probe.sh" <<'EOS'
+PATH=$PATH:/system/bin   # the job runner's PATH has only Termux's programs
 show() { # pid label
 	echo "$2 (pid $1, $(cat /proc/$1/comm)): uid $(awk '/^Uid/ {print $2}' /proc/$1/status), allowed cpus $(awk '/^Cpus_allowed_list/ {print $2}' /proc/$1/status), oom_score_adj $(cat /proc/$1/oom_score_adj), selinux $(tr -d '\0' < /proc/$1/attr/current), nice $(awk '{n = split($0, a, ") "); split(a[n], b, " "); print b[17]}' /proc/$1/stat)"
 	echo "    groups: $(tr '\n' ' ' < /proc/$1/cgroup)"

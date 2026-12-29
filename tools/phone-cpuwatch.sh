@@ -278,9 +278,9 @@ shell_prep() { # copy the miner and the Termux libraries it needs to where the s
 		for n in $("$re" -d "${q[$i]}" 2>/dev/null | sed -n 's/.*(\{0,1\}NEEDED)\{0,1\}.*\[\(.*\)\].*/\1/p'); do
 			[ -f "$PREFIX/lib/$n" ] || continue; case " ${q[*]} " in *" $PREFIX/lib/$n "*) continue;; esac; q+=("$PREFIX/lib/$n"); files+=("$PREFIX/lib/$n"); done
 		i=$((i + 1)); done
-	{ echo '#!/system/bin/sh'; echo "cd $SHD || exit 1; echo \$\$ > pid; i=0"
+	{ echo '#!/system/bin/sh'; echo 'PATH=/system/bin; export PATH'; echo "cd $SHD || exit 1; echo \$\$ > pid; i=0"
 	  echo 'while [ ! -e go ]; do i=$((i + 1)); [ $i -gt 150 ] && exit 1; sleep 0.2; done'
-	  echo "unset LD_PRELOAD; export LD_LIBRARY_PATH=$SHD HOME=$SHD PATH=/system/bin"
+	  echo "unset LD_PRELOAD; export LD_LIBRARY_PATH=$SHD HOME=$SHD"
 	  env | grep -E '^VERUS_(SEL|SEL1|LANES|PRE1|X3|X4|X5|SELMAP|SORT|V23|KEYPICK|PIN|EXACT_TARGET)=' | sed 's/^/export /'
 	  echo "exec ./ccminer-verus -a verus --benchmark -t $NCPU --no-color $*"; } > "$HOME/verus-runs/.shell-run.sh"
 	timeout 60 "$SU" -c "rm -rf $SHD && mkdir $SHD && cp -L ${files[*]} $SHD/ && { [ -f $SHD/ccminer-verus ] || mv $SHD/${BIN##*/} $SHD/ccminer-verus; } && cp $HOME/verus-runs/.shell-run.sh $SHD/run.sh && chown -R 2000:2000 $SHD && chmod -R 755 $SHD" </dev/null || { echo "start=shell: copying to $SHD failed"; exit 1; }
@@ -290,12 +290,12 @@ shell_prep() { # copy the miner and the Termux libraries it needs to where the s
 SHPLACE='
 cd '$SHD' || exit 1; i=0; while [ ! -s pid ]; do i=$((i + 1)); [ $i -gt 100 ] && { echo "no pid"; exit 1; }; sleep 0.1; done
 p=$(cat pid); PATH=$PATH:/system/bin; a=$(pidof adbd | cut -d" " -f1); [ -n "$a" ] || { echo "adbd is not running"; exit 1; }
-g=$(sed -n "s/^[0-9]*:cpuset://p" /proc/$a/cgroup); echo $p > /dev/cpuset$g/tasks || exit 1
+g=$(sed -n "s/^[0-9]*:cpuset://p" /proc/$a/cgroup); echo $p > /dev/cpuset$g/tasks || { echo "cannot move pid $p to group $g"; exit 1; }
 b=$(sed -n "s/^[0-9]*:schedtune://p" /proc/$a/cgroup); [ -n "$b" ] && echo $p > /dev/stune$b/tasks
 cat /proc/$a/oom_score_adj > /proc/$p/oom_score_adj
 echo "adbd:  $(tr "\n" " " < /proc/$a/cgroup)"; echo "miner: $(tr "\n" " " < /proc/$p/cgroup)"; : > go
 '
-shell_place() { local o; o=$(timeout 30 "$SU" -c "$SHPLACE" </dev/null 2>&1) || { echo "start=shell failed: $o"; exit 1; }
+shell_place() { local o; o=$(timeout 30 "$SU" -c "$SHPLACE" </dev/null 2>&1) || { echo "start=shell failed: $o; miner log: $(tail -n 3 "$LOG")"; exit 1; }
 	echo "$o" | sed "s/^/$(ts) start=shell groups of /"; RP=$("$SU" -c "cat $SHD/pid" </dev/null); case "$RP" in ''|*[!0-9]*) echo "start=shell: no pid"; exit 1;; esac; }
 shell_stop() { [ "$START" = shell ] || return 0
 	timeout 20 "$SU" -c "p=${RP:-0}; case \"\$(cat /proc/\$p/comm 2>/dev/null)\" in ccminer*) kill \$p; sleep 1;; esac; rm -rf $SHD" </dev/null; }

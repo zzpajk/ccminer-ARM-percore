@@ -15,8 +15,42 @@
 # snapshots of /proc MINUTES (default 20) apart and ends. It starts, stops and changes nothing, and sleeps in between.
 # "prod-report" prints the CPU time every miner thread missed and who used it. Neither the miner's command line nor
 # any other argument is recorded (pool, wallet), only the script names of bash / sh / node processes.
+#
+# phone-load.sh startprobe
+# How does a process started from an ADB shell differ from one started in Termux? Prints the core groups (cpuset), the
+# scheduler boost group, the oom score and the allowed CPUs of Termux, of adbd and of an ADB shell seen while it runs,
+# plus what a screen-off test needs. Turns the screen off once for 10 s and back on; changes nothing else.
 set -u
 PW="$HOME/.prodwatch"
+if [ "${1:-}" = startprobe ]; then
+	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
+	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }
+	cat > "$PW.probe.sh" <<'EOS'
+show() { # pid label
+	echo "$2 (pid $1, $(cat /proc/$1/comm)): uid $(awk '/^Uid/ {print $2}' /proc/$1/status), allowed cpus $(awk '/^Cpus_allowed_list/ {print $2}' /proc/$1/status), oom_score_adj $(cat /proc/$1/oom_score_adj), selinux $(tr -d '\0' < /proc/$1/attr/current), nice $(awk '{n = split($0, a, ") "); split(a[n], b, " "); print b[17]}' /proc/$1/stat)"
+	echo "    groups: $(tr '\n' ' ' < /proc/$1/cgroup)"
+}
+scr() { echo "screen $1: $(dumpsys power 2>&1 | grep -E 'mWakefulness=|Display Power' | tr -s ' ' | tr '\n' ';') nfc $(dumpsys nfc 2>/dev/null | grep -m 1 mScreenState=); focus $(dumpsys window 2>/dev/null | grep -m 1 mCurrentFocus)"
+	for f in /sys/class/backlight/*/brightness /sys/class/backlight/*/actual_brightness /sys/class/backlight/*/bl_power /sys/class/lcd/*/lcd_power; do [ -r $f ] && echo "    $f = $(cat $f)"; done; }
+echo "android $(getprop ro.build.version.release), sdk $(getprop ro.build.version.sdk); root: $(id)"
+for g in top-app foreground background system-background restricted; do echo "  cpuset $g = $(cat /dev/cpuset/$g/cpus)"; done
+echo "  mounts: $(grep -E 'cpuset|stune|cpuctl|memcg|schedtune' /proc/mounts | cut -d' ' -f2,4 | tr '\n' ';')"
+show $1 "this Termux job"; show $$ "root shell started by su"
+for n in magiskd com.termux; do p=$(pidof $n | cut -d' ' -f1); [ -n "$p" ] && show $p $n; done
+A=$(pidof adbd | cut -d' ' -f1); [ -n "$A" ] && show $A adbd || echo "adbd is not running"
+echo "stock foreground cpus at boot (init files): $(grep -hE 'cpuset/foreground/cpus' /init*.rc /vendor/etc/init/*.rc /vendor/etc/init/hw/*.rc /system/etc/init/*.rc 2>/dev/null | tr -s ' ' | sort -u | tr '\n' ';')"
+# the dashboard reads the phone over ADB about once a minute: catch one of its shells as the reference
+if [ -n "$A" ]; then s0=$SECONDS; hit=""
+	while [ $((SECONDS - s0)) -lt 66 ] && [ -z "$hit" ]; do
+		hit=$(ps -A -o PID,PPID 2>/dev/null | awk -v a=$A '$2 == a {print $1; exit}'); [ -n "$hit" ] && { show $hit "real ADB shell" 2>/dev/null; break; }; sleep 0.05; done
+	[ -n "$hit" ] || echo "no ADB shell seen in 66 s"; fi
+scr before; input keyevent 223; sleep 10; scr "after sleep key"; input keyevent 224; sleep 2; scr "after wake key"
+EOS
+	timeout 105 "$SU" -c "sh $PW.probe.sh $$" </dev/null 2>&1; rm -f "$PW.probe.sh"
+	echo "adb in Termux: $(command -v adb || echo none); setpriv: $(command -v setpriv || echo none); readelf: $(command -v readelf llvm-readelf | tr '\n' ' ')"
+	echo "watchdog, keep in front: $(grep -c 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null) lines, last: $(grep 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null | tail -3 | tr '\n' ';')"
+	exit 0
+fi
 if [ "${1:-}" = prod ] || [ "${1:-}" = prod-report ]; then
 	SU=""; for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
 	[ -n "$SU" ] || { echo "needs root (Android su)"; exit 1; }

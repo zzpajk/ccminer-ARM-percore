@@ -30,10 +30,10 @@ show() { # pid label
 	echo "$2 (pid $1, $(cat /proc/$1/comm)): uid $(awk '/^Uid/ {print $2}' /proc/$1/status), allowed cpus $(awk '/^Cpus_allowed_list/ {print $2}' /proc/$1/status), oom_score_adj $(cat /proc/$1/oom_score_adj), selinux $(tr -d '\0' < /proc/$1/attr/current), nice $(awk '{n = split($0, a, ") "); split(a[n], b, " "); print b[17]}' /proc/$1/stat)"
 	echo "    groups: $(tr '\n' ' ' < /proc/$1/cgroup)"
 }
-scr() { echo "screen $1: $(dumpsys power 2>&1 | grep -E 'mWakefulness=|Display Power' | tr -s ' ' | tr '\n' ';') nfc $(dumpsys nfc 2>/dev/null | grep -m 1 mScreenState=); focus $(dumpsys window 2>/dev/null | grep -m 1 mCurrentFocus)"
+scr() { echo "screen $1: $(timeout 6 dumpsys power 2>&1 | grep -E 'mWakefulness=|Display Power' | tr -s ' ' | tr '\n' ';') nfc $(timeout 6 dumpsys nfc 2>/dev/null | grep -m 1 mScreenState=); focus $(timeout 6 dumpsys window 2>/dev/null | grep -m 1 mCurrentFocus)"
 	for f in /sys/class/backlight/*/brightness /sys/class/backlight/*/actual_brightness /sys/class/backlight/*/bl_power /sys/class/lcd/*/lcd_power; do [ -r $f ] && echo "    $f = $(cat $f)"; done; }
 echo "android $(getprop ro.build.version.release), sdk $(getprop ro.build.version.sdk); root: $(id)"
-for g in top-app foreground background system-background restricted; do echo "  cpuset $g = $(cat /dev/cpuset/$g/cpus)"; done
+echo "dumpsys: $(command -v dumpsys), sh ${KSH_VERSION:-not mksh}, date $(date +%T)"
 echo "  mounts: $(grep -E 'cpuset|stune|cpuctl|memcg|schedtune' /proc/mounts | cut -d' ' -f2,4 | tr '\n' ';')"
 show $1 "this Termux job"; show $$ "root shell started by su"
 for n in magiskd com.termux; do p=$(pidof $n | cut -d' ' -f1); [ -n "$p" ] && show $p $n; done
@@ -46,7 +46,7 @@ if [ -n "$A" ]; then s0=$SECONDS; hit=""
 	[ -n "$hit" ] || echo "no ADB shell seen in 66 s"; fi
 scr before; input keyevent 223; sleep 10; scr "after sleep key"; input keyevent 224; sleep 2; scr "after wake key"
 EOS
-	timeout 105 "$SU" -c "sh $PW.probe.sh $$" </dev/null 2>&1; rm -f "$PW.probe.sh"
+	timeout 105 "$SU" -c "/system/bin/sh $PW.probe.sh $$" </dev/null 2>&1; rm -f "$PW.probe.sh"
 	echo "adb in Termux: $(command -v adb || echo none); setpriv: $(command -v setpriv || echo none); readelf: $(command -v readelf llvm-readelf | tr '\n' ' ')"
 	echo "watchdog, keep in front: $(grep -c 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null) lines, last: $(grep 'keep in front' "$HOME/.verusproxy/boot.log" 2>/dev/null | tail -3 | tr '\n' ';')"
 	exit 0

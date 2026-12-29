@@ -31,6 +31,12 @@
 # every thermal zone without a name filter, every active cooling device, the clock limits of each cpufreq policy and the
 # clock the fastest cluster really used, battery temperature / status, and every change of a trip point. It also prints
 # all settings of the zones (trip points, bound cooling devices, governor) before the start and at the end.
+# start=termux|shell (WATCH_LITE=1 only): how the miner is started. "termux": as always, a child of Termux. "shell": as
+# from "adb shell": a copy in /data/local/tmp runs as Android's shell user (uid 2000) in adbd's core group, scheduler
+# group and oom score, so Android does not treat it as part of an app. Placed there by root before the miner pins its
+# threads (moving a process to another core group later drops the pins). Both print which CPUs each thread may use.
+# screen=on|off: wake the screen once, or keep it off (the verusProxy watchdog wakes it every 3 min; a loop turns it off
+# again). fg=LIST (with nowiden): set the foreground core group to LIST for the run, e.g. fg=0-2,4-7 = a stock S8.
 set -u
 MIN="${1:-120}"; MODE="${2:-widen}"; CAPMHZ=""
 # MODE may carry ",capNNNN": cap the fast cores (all CPUs above the slowest cluster) at NNNN MHz (root)
@@ -51,7 +57,7 @@ case "$CAPMHZ" in *[!0-9]*) echo "bad cap value $CAPMHZ"; exit 2;; esac
 case "$STS" in ''|*[!0-9]*|0) STS=300;; esac
 case "$MIN" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac
 MOPTS=(); WANTBIN=""; EXPECTSEL=""; EXPECTSEL1=""; EXPECTBUILD=""
-POOL=""; WORKER=""; STUNE=0; LITE=0; THERM=0
+POOL=""; WORKER=""; STUNE=0; LITE=0; THERM=0; START=""; SCREEN=""; FGSET=""
 for o in "$@"; do
 	case "$o" in
 		VERUS_SELMAP=*)
@@ -63,6 +69,9 @@ for o in "$@"; do
 			case "${o#*=}" in ''|*[!0-9,]*) echo "bad value in $o"; exit 2;; esac; export "$o";;
 		VERUS_X4=*|VERUS_X5=*)   # 0, 1, or 0xMASK (four or five lanes on those CPUs only)
 			case "${o#*=}" in 0|1|0x[0-9a-fA-F]|0x[0-9a-fA-F][0-9a-fA-F]) export "$o";; *) echo "bad value in $o"; exit 2;; esac;;
+		start=termux|start=shell) START=${o#*=};;
+		screen=on|screen=off) SCREEN=${o#*=};;
+		fg=*) case "${o#*=}" in ''|*[!0-9,-]*) echo "bad value in $o"; exit 2;; esac; FGSET=${o#*=};;
 		WATCH_LITE=[01]) LITE=${o#*=};;
 		WATCH_THERMAL=[1-9]|WATCH_THERMAL=[1-5][0-9]|WATCH_THERMAL=60) THERM=${o#*=};;
 		stune) STUNE=1;;   # apply the scheduler settings of github.com/iSonik/S9-Tweak- (root; restored at the end)
@@ -82,6 +91,8 @@ for o in "$@"; do
 	esac
 done
 set -- ${MOPTS[@]+"${MOPTS[@]}"}
+[ -z "$START$SCREEN$FGSET" ] || { [ $LITE = 1 ] && [ -z "$POOL" ]; } || { echo "start= / screen= / fg= need WATCH_LITE=1 and no pool"; exit 2; }
+[ -z "$FGSET" ] || [ "$MODE" = nowiden ] || { echo "fg= needs nowiden"; exit 2; }
 F=/dev/cpuset/foreground/cpus
 SU=""
 for s in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su /data/adb/magisk/su; do [ -x "$s" ] && { SU=$s; break; }; done
@@ -258,6 +269,65 @@ if [ "$MODE" = widen ]; then
 	[ -n "$SU" ] || { echo "widen needs root (Android su)"; exit 1; }
 	timeout 15 "$SU" -c "echo $ALL > $F" </dev/null && echo "$(ts) foreground cpuset set ONCE to $(cat $F) (no repeat loop)"
 fi
+[ -z "$START$SCREEN$FGSET" ] || [ -n "$SU" ] || { echo "start= / screen= / fg= need root (Android su)"; exit 1; }
+# --- start=shell / screen= / fg=
+SHD=/data/local/tmp/verus-start; SCRSTOP="$HOME/verus-runs/.screen.stop"; RP=""
+shell_prep() { # copy the miner and the Termux libraries it needs to where the shell user can read them
+	local re q=("$BIN") files=("$BIN") i=0 n; re=$(command -v readelf || command -v llvm-readelf) || { echo "start=shell: no readelf"; exit 1; }
+	while [ $i -lt ${#q[@]} ]; do
+		for n in $("$re" -d "${q[$i]}" 2>/dev/null | sed -n 's/.*(\{0,1\}NEEDED)\{0,1\}.*\[\(.*\)\].*/\1/p'); do
+			[ -f "$PREFIX/lib/$n" ] || continue; case " ${q[*]} " in *" $PREFIX/lib/$n "*) continue;; esac; q+=("$PREFIX/lib/$n"); files+=("$PREFIX/lib/$n"); done
+		i=$((i + 1)); done
+	{ echo '#!/system/bin/sh'; echo "cd $SHD || exit 1; echo \$\$ > pid; i=0"
+	  echo 'while [ ! -e go ]; do i=$((i + 1)); [ $i -gt 150 ] && exit 1; sleep 0.2; done'
+	  echo "unset LD_PRELOAD; export LD_LIBRARY_PATH=$SHD HOME=$SHD PATH=/system/bin"
+	  env | grep -E '^VERUS_(SEL|SEL1|LANES|PRE1|X3|X4|X5|SELMAP|SORT|V23|KEYPICK|PIN|EXACT_TARGET)=' | sed 's/^/export /'
+	  echo "exec ./ccminer-verus -a verus --benchmark -t $NCPU --no-color $*"; } > "$HOME/verus-runs/.shell-run.sh"
+	timeout 60 "$SU" -c "rm -rf $SHD && mkdir $SHD && cp -L ${files[*]} $SHD/ && { [ -f $SHD/ccminer-verus ] || mv $SHD/${BIN##*/} $SHD/ccminer-verus; } && cp $HOME/verus-runs/.shell-run.sh $SHD/run.sh && chown -R 2000:2000 $SHD && chmod -R 755 $SHD" </dev/null || { echo "start=shell: copying to $SHD failed"; exit 1; }
+	echo "$(ts) start=shell: $((${#files[@]} - 1)) Termux libraries copied next to the miner in $SHD"
+}
+# as root, before the miner starts: put it where an ADB shell's children live, then let it go
+SHPLACE='
+cd '$SHD' || exit 1; i=0; while [ ! -s pid ]; do i=$((i + 1)); [ $i -gt 100 ] && { echo "no pid"; exit 1; }; sleep 0.1; done
+p=$(cat pid); a=$(pidof adbd | cut -d" " -f1); [ -n "$a" ] || { echo "adbd is not running"; exit 1; }
+g=$(sed -n "s/^[0-9]*:cpuset://p" /proc/$a/cgroup); echo $p > /dev/cpuset$g/tasks || exit 1
+b=$(sed -n "s/^[0-9]*:schedtune://p" /proc/$a/cgroup); [ -n "$b" ] && echo $p > /dev/stune$b/tasks
+cat /proc/$a/oom_score_adj > /proc/$p/oom_score_adj
+echo "adbd:  $(tr "\n" " " < /proc/$a/cgroup)"; echo "miner: $(tr "\n" " " < /proc/$p/cgroup)"; : > go
+'
+shell_place() { local o; o=$(timeout 30 "$SU" -c "$SHPLACE" </dev/null 2>&1) || { echo "start=shell failed: $o"; exit 1; }
+	echo "$o" | sed "s/^/$(ts) start=shell groups of /"; RP=$("$SU" -c "cat $SHD/pid" </dev/null); case "$RP" in ''|*[!0-9]*) echo "start=shell: no pid"; exit 1;; esac; }
+shell_stop() { [ "$START" = shell ] || return 0
+	timeout 20 "$SU" -c "p=${RP:-0}; case \"\$(cat /proc/\$p/comm 2>/dev/null)\" in ccminer*) kill \$p; sleep 1;; esac; rm -rf $SHD" </dev/null; }
+# one line per status, the same work for both ways of starting: groups, screen, and the CPUs each thread may use.
+# "own cores" = how many of the CPUs have a thread pinned to them; below the CPU count, a miner thread lost its core.
+start_sample() {
+	local o; o=$(timeout 15 "$SU" -c "p=$RP; echo \"@ \$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' /proc/\$p/status) \$(cat /proc/\$p/cpuset) \$(timeout 5 dumpsys power | sed -n 's/^ *mWakefulness=//p' | head -n 1)\"; for t in /proc/\$p/task/*; do echo \"\$(sed -n 's/^Cpus_allowed_list:[^0-9]*//p' \$t/status) \$(sed 's/.*) //' \$t/stat | cut -d' ' -f37)\"; done" </dev/null 2>/dev/null)
+	L_AL=$(echo "$o" | awk '$1 == "@" {print $2}')
+	L_ST=$(echo "$o" | awk -v n="$NCPU" '$1 == "@" { g = $3; w = $4; next } $1 ~ /^[0-9]+$/ { own[$1]++; if ($1 != $2) off++; next } { r = r " " $1 "@" $2 }
+		END { c = 0; for (i in own) c++; printf "group %s, screen %s, own cores %d/%d%s, other threads (allowed@last):%s", g, w, c, n, (off ? ", OFF THEIR CORE " off : ""), r }')
+}
+# keep the screen off: a root loop looks at the panel every 2 s (one small file) and presses "sleep" only when it is lit
+SCRLOOP='
+p=$1; stop=$2; mx=$3; s0=$SECONDS; n=0; t=0; trap "" HUP; f=""
+for x in /sys/class/backlight/panel/brightness /sys/class/backlight/*/brightness; do [ -r $x ] && { f=$x; break; }; done
+input keyevent 223; sleep 3; read -r off < $f
+while [ ! -e "$stop" ] && [ -d "/proc/$p" ] && [ $((SECONDS - s0)) -lt $mx ]; do
+	read -r b < $f; t=$((t + 1)); [ "$b" != "$off" ] && { n=$((n + 1)); input keyevent 223; }; sleep 2
+done
+echo "$n $t $f $off" > "$stop.n"; input keyevent 224
+'
+screen_start() { [ -n "$SCREEN" ] || return 0
+	if [ "$SCREEN" = on ]; then timeout 15 "$SU" -c "input keyevent 224" </dev/null; else
+		rm -f "$SCRSTOP" "$SCRSTOP.n"; "$SU" -c "set -- $$ $SCRSTOP $((MIN * 60 + 600)); $SCRLOOP" </dev/null >/dev/null 2>&1 &
+		sleep 5; fi; }
+screen_stop() { [ "$SCREEN" = off ] && [ ! -e "$SCRSTOP" ] || return 0; touch "$SCRSTOP"; sleep 4
+	echo "$(ts) screen kept off; turned off again (times, looks, file, off value): $("$SU" -c "cat $SCRSTOP.n" </dev/null 2>/dev/null)"; }
+if [ -n "$FGSET" ]; then
+	[ -n "$ORIG" ] || { echo "fg=: cannot read $F"; exit 1; }
+	trap 'timeout 15 "$SU" -c "echo $ORIG > $F" </dev/null' EXIT   # until cleanup takes over
+	timeout 15 "$SU" -c "echo $FGSET > $F" </dev/null; echo "$(ts) foreground cpuset set to $(cat $F) for this run (was $ORIG)"
+fi
 CAPPED=""
 if [ -n "$CAPMHZ" ]; then
 	[ -n "$SU" ] || { echo "cap needs root (Android su)"; exit 1; }
@@ -313,20 +383,26 @@ lowcap_stop() { # stop the loop, write the maximum once more, and show what the 
 LOG="$HOME/verus-runs/cpuwatch-miner.log"
 [ "$THERM" != 0 ] && { therm_info "before the start"; therm_start; sleep $((THERM + 1)); }
 echo "$(date '+%F %T') variant environment: $(env | grep -E '^VERUS_(SEL|SEL1|LANES|PRE1|X3|SELMAP|SORT|V23)=' | tr '\n' ' ')(empty = built-in defaults)"
+screen_start; [ "$START" = shell ] && shell_prep "--time-limit=$((MIN * 60 + 300))" "$@"
 if [ -n "$POOL" ]; then
 	echo "$(date '+%F %T') POOL session on $POOL as $WORKER (password x)"
 	"$BIN" -a verus -o "$POOL" -u "$WORKER" -p x -t "$NCPU" --no-color --summary-interval=60 "$@" > "$LOG" 2>&1 < /dev/null &
+elif [ "$START" = shell ]; then
+	# MP is the su client, which lives as long as the miner; the miner itself is RP. The time limit ends it if this script dies.
+	"$SU" 2000 -c "/system/bin/sh $SHD/run.sh" > "$LOG" 2>&1 < /dev/null &
 else
-"$BIN" -a verus --benchmark -t "$NCPU" --no-color "$@" > "$LOG" 2>&1 < /dev/null &
+"$BIN" -a verus --benchmark -t "$NCPU" --no-color ${START:+--time-limit=$((MIN * 60 + 300))} "$@" > "$LOG" 2>&1 < /dev/null &
 fi
 MP=$!
-cleanup() { kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; lowcap_stop; [ "$THERM" != 0 ] && touch "$THLOG.stop"
+cleanup() { shell_stop; [ -n "$FGSET" ] && timeout 15 "$SU" -c "echo $ORIG > $F" </dev/null && echo "$(ts) foreground cpuset put back to $(cat $F)"; screen_stop
+	kill "$MP" 2>/dev/null; wait "$MP" 2>/dev/null; lowcap_stop; [ "$THERM" != 0 ] && touch "$THLOG.stop"
 	if [ "$MODE" = widen ] && [ -n "$ORIG" ]; then timeout 15 "$SU" -c "echo $ORIG > $F" </dev/null && echo "$(ts) foreground cpuset restored to $ORIG"; fi
 	if [ "$STUNE" = 1 ] && [ -s "$ST_SAVE" ]; then
 		timeout 30 "$SU" -c "while IFS== read f old new; do echo \$old > \$f; done < $ST_SAVE" </dev/null 2>/dev/null; echo "$(ts) stune values restored"; rm -f "$ST_SAVE"; fi
 	for c in $CAPPED; do timeout 15 "$SU" -c "cat $C/$c/cpufreq/cpuinfo_max_freq > $C/$c/cpufreq/scaling_max_freq" </dev/null; done
 	[ -n "$CAPPED" ] && echo "$(ts) clock cap removed:$CAPPED (now $(for c in $CAPPED; do printf '%s ' $(( $(cat $C/$c/cpufreq/scaling_max_freq) / 1000 )); done)MHz)"; }
 trap cleanup EXIT
+if [ "$START" = shell ]; then shell_place; else RP=$MP; fi
 # 15 s after the miner start: the VERUS_KEYPICK startup probe times memory blocks and needs a steady clock
 [ -n "$LOWCAP" ] && { sleep 15; lowcap_start; }
 # "stune": the echo lines of github.com/iSonik/S9-Tweak-/Script (schedtune boosts, cpusets, load balance), written
@@ -383,7 +459,7 @@ if [ $LITE = 1 ]; then
 		[ "$tick" -gt "$now" ] && sleep $((tick - now))
 		printf -v now '%(%s)T' -1; printf -v stamp '%(%F %T)T' -1
 		[ $snapped = 0 ] && [ $((now - t_start)) -ge 300 ] && [ "$now" -lt "$end" ] && { snap 1; snapped=1; }
-		lite_sample; samples=$((samples + 1))
+		lite_sample; L_ST=""; [ -n "$START" ] && start_sample; samples=$((samples + 1))
 		[ "$L_AL" != "$ALL" ] && narrow=$((narrow + 1))
 		cur="foreground=$L_FG miner_allowed=$L_AL"
 		[ "$cur" != "$last" ] && { [ -n "$last" ] && changes=$((changes + 1)); echo "$stamp CHANGE $cur"; last=$cur; }
@@ -391,7 +467,7 @@ if [ $LITE = 1 ]; then
 			stn=$((stn + 1)); { [ -n "$L_COOL" ] || [ -n "$L_CAPS" ]; } && thr=$((thr + 1))
 			[ -n "$L_TMAX" ] && { tsum=$((tsum + L_TMAX)); tcnt=$((tcnt + 1)); [ "$L_TMAX" -gt "$tpeak" ] && tpeak=$L_TMAX; }
 		fi
-		echo "$stamp status: MHz $L_MHZ | caps ${L_CAPS:-none} | $L_TEMPS | max ${L_TMAX:-?}C | cooling ${L_COOL:-none} | $cur | miner rss ${L_RSS:-?} kB, ${L_THR:-?} threads"
+		echo "$stamp status: MHz $L_MHZ | caps ${L_CAPS:-none} | $L_TEMPS | max ${L_TMAX:-?}C | cooling ${L_COOL:-none} | $cur | miner rss ${L_RSS:-?} kB, ${L_THR:-?} threads${L_ST:+ | $L_ST}"
 	done
 	# hashrate for the summary lines below: the miner's own Summary totals after the first five
 	read -r sum cnt <<< "$(grep -oE 'Summary: [0-9.]+ [kMG]?H/s' "$LOG" | awk 'NR > 5 { v = $2; if ($3 == "MH/s") v *= 1000; if ($3 == "H/s") v /= 1000; s += v; n++ } END { print s + 0, n + 0 }')"
@@ -459,6 +535,7 @@ grep -q 'Accounting: ' "$LOG" && echo "$(ts) workers after the first 5 summaries
 	$1 == "Accounting:" { if (ns > 5) for (i = 2; i < NF - 1; i++) if ($i ~ /^T[0-9]+$/ && $(i + 1) == "cpu") c[$i] += $(i + 2) }
 	END { if (!n) { print "n/a"; exit } printf "total %.1f |", tot / n; for (j = 1; j <= m; j++) { t = nm[j]; printf " %s %.1f %.2f%% %s |", t, h[t] / n, c[t] / n, (c[t] > 0 ? sprintf("%.1f", h[t] / c[t] * 100) : "n/a") } printf " %d summaries", n }')"
 snap_report
+[ "$SCREEN" = off ] && screen_stop
 grep -q 'Accounting: ' "$LOG" && { echo "$(ts) worker accounting (per summary interval: thread CPU time, time inside scan calls, scan calls, job restarts; last 3):"; grep -oE 'Accounting: .*' "$LOG" | tail -3; }
 echo "$(ts) variant per thread:"; grep -oE 'Verus thread [0-9]+.*' "$LOG" | sort -t' ' -k3,3n | uniq | head -40; grep -E 'VERUS_KEYPICK: ' "$LOG" | sort -k5 | head -20
 if [ "$THERM" != 0 ]; then therm_report; fi
